@@ -215,8 +215,6 @@ const retryDiagnosticItem = async (id) => {
 	
 	try {
 		let result;
-		// Keep retry streams in the same variables as the first check (stopped when leaving this
-		// screen) and stop the previous one, so a retry never leaves the camera/microphone on.
 		if (id === 'webcam') {
 			result = await checkCamera();
 			cameraStream?.getTracks?.().forEach(track => track.stop());
@@ -326,7 +324,6 @@ const updateRefreshButtonVisibility = () => {
 	
 	const failedDiagnostics = getFailedDiagnostics();
 	
-	// Show refresh button if there are any failed diagnostics
 	if (failedDiagnostics.length > 0) {
 		refreshBtn.style.display = 'block';
 		continueBtn.style.display = 'none';

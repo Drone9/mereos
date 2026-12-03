@@ -1,3 +1,4 @@
+import { attachVideoSkeleton } from '../utils/skeleton';
 import {
 	addSectionSessionRecord,
 	checkForceClosureViolation,
@@ -2488,6 +2489,7 @@ const setupWebcam = async (mediaStream) => {
 			});
 
 			mediaWrapper.appendChild(videoElement);
+			attachVideoSkeleton(videoElement);
 
 			videoElement.play().catch((error) => logger.error('setupWebcam: video.play() failed', error));
 			if (secureFeatures?.entities?.filter(entity => aiEventsFeatures.includes(entity.key))?.length) {

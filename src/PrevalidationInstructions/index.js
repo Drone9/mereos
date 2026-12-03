@@ -42,10 +42,10 @@ export const PrevalidationInstructions = async (tabContent) => {
 		const shouldCheckBitrate = findConfigs(['verify_upload_speed'], secureFeatures?.entities).length > 0;
 		const shouldShowVideo = !isAudioEnabled || isVideoEnabled;
 		
-		let seconds = 10;
-		let timerVisible = false;
-		let timerInterval = null;
 		let isCheckingMedia = false;
+		let isWebcamLoading = false;
+		let checkPhase = 'idle'; // 'idle' | 'ai_loading' | 'media_checking'
+		let includeSystemStep = false;
 		logger.success('isCheckingMedia', isCheckingMedia);
 		logger.success('currentCaptureMode', currentCaptureMode);
 
@@ -108,40 +108,71 @@ export const PrevalidationInstructions = async (tabContent) => {
 			},
 		];
 
-		const startTimer = () => {
-			seconds = shouldCheckBitrate ? 10 : 5;
-			timerVisible = true;
-			updateTimerDisplay();
-			
-			timerInterval = setInterval(() => {
-				seconds--;
-				updateTimerDisplay();
-				if (seconds <= 0) {
-					stopTimer();
-				}
-			}, 1000);
+		const renderCheckSteps = () => {
+			const stepsElement = window.mereos.shadowRoot?.getElementById('check-steps');
+			if (!stepsElement) return;
+
+			if (checkPhase === 'idle') {
+				stepsElement.style.display = 'none';
+				stepsElement.innerHTML = '';
+				return;
+			}
+
+			const systemStepStatus = checkPhase === 'ai_loading' ? 'active' : 'complete';
+			const mediaStepStatus = checkPhase === 'media_checking' ? 'active' : 'pending';
+			const renderStep = (status, labelKey) => `
+				<div class="pvi-check-step pvi-check-step--${status}" role="listitem"${status === 'active' ? ' aria-current="step"' : ''}>
+					<span class="pvi-check-step__indicator" aria-hidden="true"></span>
+					<span class="pvi-check-step__label">${i18next.t(labelKey)}</span>
+				</div>
+			`;
+
+			stepsElement.setAttribute('aria-label', i18next.t('prevalidation_check_progress'));
+			stepsElement.innerHTML = (includeSystemStep
+				? `${renderStep(systemStepStatus, 'prevalidation_step_system')}<span class="pvi-check-step__connector" aria-hidden="true"></span>`
+				: '') + renderStep(mediaStepStatus, 'prevalidation_step_devices');
+			stepsElement.style.display = 'inline-flex';
 		};
 
-		const stopTimer = () => {
-			timerVisible = false;
-			if (timerInterval) {
-				clearInterval(timerInterval);
-				timerInterval = null;
-			}
-			updateTimerDisplay();
+		const getCheckPhaseMessage = () => {
+			if (checkPhase === 'ai_loading') return i18next.t('system_checks_being_prepared');
+			if (checkPhase === 'media_checking') return i18next.t('checking_media_compatibility');
+			return null;
 		};
 
-		const updateTimerDisplay = () => {
-			const timerElement = window.mereos.shadowRoot?.getElementById('timer-element');
-			if (timerElement) {
-				if (timerVisible && seconds > 0) {
-					timerElement.textContent = `${seconds}s`;
-					timerElement.style.display = 'block';
-				} else {
-					timerElement.style.display = 'none';
-				}
+		const setCheckPhase = (phase) => {
+			checkPhase = phase;
+			renderCheckSteps();
+
+			const phaseMessage = getCheckPhaseMessage();
+			const messageElement = window.mereos.shadowRoot?.getElementById('message');
+			if (phaseMessage && messageElement) {
+				messageElement.textContent = phaseMessage;
+				messageElement.style.color = '';
 			}
 		};
+
+		const setWebcamLoading = (loading) => {
+			isWebcamLoading = loading;
+
+			const videoContainer = window.mereos.shadowRoot?.getElementById('videoContainer');
+			const skeleton = videoContainer?.querySelector('.pvi-webcam-skeleton');
+			if (loading && videoContainer && !skeleton) {
+				videoContainer.insertAdjacentHTML('afterbegin', '<span class="skeleton-bone pvi-webcam-skeleton" aria-hidden="true"></span>');
+			} else if (!loading && skeleton) {
+				skeleton.remove();
+			}
+			if (videoContainer) {
+				videoContainer.setAttribute('aria-busy', loading ? 'true' : 'false');
+			}
+
+			const cameraDropdown = window.mereos.shadowRoot?.getElementById('cameraDropdown');
+			if (cameraDropdown && !isCheckingMedia) {
+				cameraDropdown.disabled = loading;
+			}
+			updateCheckButtonState();
+		};
+
 		const updateLightingUI = () => {
 			const lightingEl = window.mereos.shadowRoot?.getElementById('lighting-status');
 			if (!lightingEl) return;
@@ -186,7 +217,7 @@ export const PrevalidationInstructions = async (tabContent) => {
 			if (!checkButton) return;
 
 			const isLightingPoor = lightingStatus === 'dark' || lightingStatus === 'bright';
-			const shouldDisable  = permissionDenied || isLightingPoor;
+			const shouldDisable  = permissionDenied || isLightingPoor || isWebcamLoading;
 
 			checkButton.disabled        = shouldDisable;
 			checkButton.style.opacity   = shouldDisable ? '0.5' : '1';
@@ -294,7 +325,6 @@ export const PrevalidationInstructions = async (tabContent) => {
 				messageElement.style.color = '';
 			}
 
-			stopTimer();
 			isCheckingMedia = false;
 		};
 
@@ -361,66 +391,61 @@ export const PrevalidationInstructions = async (tabContent) => {
 				if (checkButton)       checkButton.style.display  = 'none';
 
 				const messageElement = window.mereos.shadowRoot.getElementById('message');
-				if (messageElement) {
-					messageElement.textContent = i18next.t('checking_media_compatibility');
-					messageElement.style.color = '';
-				}
 
 				isCheckingMedia = true;
-				startTimer();
+				// The System step is only shown when the AI model still has to be loaded.
+				includeSystemStep = needsAiModel() && !window.mereos.net;
+				setCheckPhase(includeSystemStep ? 'ai_loading' : 'media_checking');
 
-				// The model loads alongside the ICE fetch and the media check (it is usually already
-				// preloaded). A failed attempt, including a failed background preload, is retried once.
-				const modelReady = needsAiModel()
-					? loadAiModel().catch(() => loadAiModel())
-					: Promise.resolve(null);
-				modelReady.catch(() => {});
-
-				let resp = null;
-				if (shouldCheckBitrate) {
+				// Same order as dashboard-candidate: load the AI model first, then run the device and
+				// connection checks, so the model download and WebGL warm-up don't compete with the
+				// upload speed test. A failed load is retried once.
+				if (needsAiModel()) {
 					try {
-						resp = await fetchIceServers();
-					} catch (iceError) {
-						sentryExceptioMessage(iceError, { type: 'error', message: 'Failed to fetch ICE servers' });
+						await loadAiModel().catch(() => loadAiModel());
+					} catch (cocoError) {
+						isCheckingMedia = false;
+
+						sentryExceptioMessage(cocoError, { type: 'error', message: 'COCO-SSD model failed to load' });
+						registerEvent({ notify: false, eventName: 'ai_model_failed_to_load' });
+						if (window.mereos.globalCallback) {
+							window.mereos.globalCallback({
+								type: 'error',
+								message: 'ai_model_failed_to_load',
+								code: 40068
+							});
+						}
+
+						if (messageElement) {
+							messageElement.textContent = i18next.t('ai_model_failed_to_load');
+							messageElement.style.color = '#ff4444';
+						}
+						if (checkButton) checkButton.style.display = 'block';
+						if (cameraDropdown)    cameraDropdown.disabled    = false;
+						if (microphoneDropdown) microphoneDropdown.disabled = false;
+						const continueBtnOnCocoFail = window.mereos.shadowRoot.getElementById('continue-btn');
+						if (continueBtnOnCocoFail) continueBtnOnCocoFail.style.display = 'none';
+
+						return;
 					}
 				}
 
-				const mediaCheck = checkMediaInputs(shouldCheckBitrate && resp?.data);
-				mediaCheck.catch(() => {});
-
-				try {
-					await modelReady;
-				} catch (cocoError) {
-					await mediaCheck.catch(() => {});
-					stopTimer();
-					isCheckingMedia = false;
-
-					sentryExceptioMessage(cocoError, { type: 'error', message: 'COCO-SSD model failed to load' });
-					registerEvent({ notify: false, eventName: 'ai_model_failed_to_load' });
-					if (window.mereos.globalCallback) {
-						window.mereos.globalCallback({
-							type: 'error',
-							message: 'ai_model_failed_to_load',
-							code: 40068
-						});
-					}
-
-					if (messageElement) {
-						messageElement.textContent = i18next.t('ai_model_failed_to_load');
-						messageElement.style.color = '#ff4444';
-					}
-					if (checkButton) checkButton.style.display = 'block';
-					if (cameraDropdown)    cameraDropdown.disabled    = false;
-					if (microphoneDropdown) microphoneDropdown.disabled = false;
-					const continueBtnOnCocoFail = window.mereos.shadowRoot.getElementById('continue-btn');
-					if (continueBtnOnCocoFail) continueBtnOnCocoFail.style.display = 'none';
-
-					return;
+				if (checkPhase === 'ai_loading') {
+					setCheckPhase('media_checking');
 				}
 
-				const result = await mediaCheck;
+				const [resp] = await Promise.all([
+					shouldCheckBitrate
+						? fetchIceServers().catch((iceError) => {
+							sentryExceptioMessage(iceError, { type: 'error', message: 'Failed to fetch ICE servers' });
+							return null;
+						})
+						: Promise.resolve(null),
+					new Promise(resolve => setTimeout(resolve, 50)), // let the Devices step paint first
+				]);
 
-				stopTimer();
+				const result = await checkMediaInputs(shouldCheckBitrate && resp?.data);
+
 				isCheckingMedia = false;
 
 				if (result.error) {
@@ -459,7 +484,6 @@ export const PrevalidationInstructions = async (tabContent) => {
 					}
 				}
 			} catch (error) {
-				stopTimer();
 				isCheckingMedia = false;
 
 				registerEvent({ notify: false, eventName: 'media_check_exception' });
@@ -490,6 +514,8 @@ export const PrevalidationInstructions = async (tabContent) => {
 				const continueBtnOnException = window.mereos.shadowRoot.getElementById('continue-btn');
 				if (continueBtnOnException) continueBtnOnException.style.display = 'none';
 				sentryExceptioMessage(error, { type: 'error', message: 'Media check exception' });
+			} finally {
+				setCheckPhase('idle');
 			}
 		};
 
@@ -545,8 +571,8 @@ export const PrevalidationInstructions = async (tabContent) => {
 				${videoContainerHTML}
 				${dropdownContainerHTML}
 				<div id="message" class="pvi-query-msg">${i18next.t('select_preferred_camera_and_microphone')}</div>
-				<div id="timer-element" class="pvi-query-timer" style="display: none;"></div>
 				<div id="button-container" class="pvi-btn-container">
+					<div id="check-steps" class="pvi-check-steps" role="list" style="display: none;"></div>
 					<button id="check-btn" class="orange-filled-btn" style="padding: 9px 32px;">
 						${i18next.t('check_camera_mic')}
 					</button>
@@ -630,6 +656,7 @@ export const PrevalidationInstructions = async (tabContent) => {
 					}
 
 					if (videoContainer) videoContainer.innerHTML = '';
+					setWebcamLoading(true);
 				}
 
 				const mediaConstraints = {};
@@ -664,8 +691,20 @@ export const PrevalidationInstructions = async (tabContent) => {
 						`);
 												
 						const videoElement = window.mereos.shadowRoot.getElementById('myVideo');
+						// Keep the skeleton until the first frame is ready, then swap it for the video.
+						videoElement.style.display = 'none';
+						const revealVideo = () => {
+							videoElement.removeEventListener('loadeddata', revealVideo);
+							videoElement.removeEventListener('playing', revealVideo);
+							videoElement.style.display = '';
+							setWebcamLoading(false);
+						};
+						videoElement.addEventListener('loadeddata', revealVideo);
+						videoElement.addEventListener('playing', revealVideo);
 						if (window.mereos.globalStream) {
 							videoElement.srcObject = window.mereos.globalStream;
+						} else {
+							revealVideo();
 						}
 
 						videoElement.addEventListener('playing', () => {
@@ -679,6 +718,7 @@ export const PrevalidationInstructions = async (tabContent) => {
 				updateUI();
 			} catch (error) {
 				logger.error('Webcam error:', error);
+				setWebcamLoading(false);
 				stopLightingCheck();
                 
 				if (error.name === 'NotAllowedError' || error.name === 'PermissionDeniedError') {
@@ -727,7 +767,12 @@ export const PrevalidationInstructions = async (tabContent) => {
 				const checkButtonHidden    = checkButton    && checkButton.style.display    === 'none';
 				const continueButtonVisible = continueButton && continueButton.style.display === 'block';
         
-				if (checkButtonHidden && continueButtonVisible) {
+				const phaseMessage = getCheckPhaseMessage();
+
+				if (phaseMessage) {
+					messageElement.textContent = phaseMessage;
+					messageElement.style.color = '';
+				} else if (checkButtonHidden && continueButtonVisible) {
 					messageElement.textContent = i18next.t('media_check_success');
 					messageElement.style.color = '';
 				} else if (permissionDenied) {
@@ -756,6 +801,7 @@ export const PrevalidationInstructions = async (tabContent) => {
 			}
 
 			updateLightingUI();
+			renderCheckSteps();
 
 			if (shouldShowVideo) {
 				if (!streamExists || !streamActive) {
@@ -808,10 +854,6 @@ export const PrevalidationInstructions = async (tabContent) => {
 		};
 		
 		window.mereos.cleanupPrevalidationTimers = () => {
-			if (timerInterval) {
-				clearInterval(timerInterval);
-				timerInterval = null;
-			}
 			if (lightingIntervalId) {
 				clearInterval(lightingIntervalId);
 				lightingIntervalId = null;

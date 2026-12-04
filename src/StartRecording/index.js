@@ -1,3 +1,4 @@
+import { attachVideoSkeleton } from '../utils/skeleton';
 import {
 	addSectionSessionRecord,
 	checkForceClosureViolation,
@@ -6,6 +7,7 @@ import {
 	detectBackButton,
 	detectBackButtonCallback,
 	detectPageRefresh,
+	detectPageRefreshCallback,
 	enableCopyPasteCut,
 	enableTextHighlighting,
 	findConfigs,
@@ -56,9 +58,12 @@ let isMediaError = false;
 let isSignalingError = false;
 let isPauseResumeBusy = false;
 let isReconnectingDevice = false;
+// Kept out of window.mereos so the pause slate can't be switched on from the console.
+let isRecordingPaused = false;
 const CANVAS_CAPTURE_FPS = 15;
 const AI_MAX_DETECTIONS = 10;
 const AI_MIN_SCORE = 0.5;
+const AI_VIDEO_LOAD_TIMEOUT_MS = 10000;
 
 const resolvePermissionType = (trackType, kind) => {
 	if (trackType === 'microphone' || kind === 'audio') return 'microphone';
@@ -138,6 +143,20 @@ const invokeStartSessionCallback = (payload) => {
 const abortFailedSessionStart = async (error) => {
 	logger.error('Aborting session start after candidate_session API failure:', error);
 
+	await teardownFailedSessionStart();
+
+	showToast('error', 'something_went_wrong_please_contact_support');
+	invokeStartSessionCallback({
+		type: 'error',
+		message: 'error_saving_session_info',
+		code: 40018,
+		details: error,
+	});
+};
+
+// Undoes a half-finished start: disconnects the room (so nothing keeps recording),
+// releases devices and lockdown, and marks the session as not running.
+const teardownFailedSessionStart = async ({ keepScreenShare = false } = {}) => {
 	window.mereos.isStoppingSession = true;
 	window.mereos.isReleasingMedia = true;
 
@@ -160,7 +179,7 @@ const abortFailedSessionStart = async (error) => {
 	}
 	cleanupForceFullscreen();
 
-	await releaseAllMediaStreams({ force: true });
+	await releaseAllMediaStreams({ force: true, keepScreenShare });
 
 	window.mereos.recordingStart = false;
 	window.mereos.sessionActive = false;
@@ -170,14 +189,6 @@ const abortFailedSessionStart = async (error) => {
 
 	window.mereos.isReleasingMedia = false;
 	window.mereos.isStoppingSession = false;
-
-	showToast('error', 'something_went_wrong_please_contact_support');
-	invokeStartSessionCallback({
-		type: 'error',
-		message: 'error_saving_session_info',
-		code: 40018,
-		details: error,
-	});
 };
 
 const finalizeSuccessfulSessionStart = async (session) => {
@@ -365,7 +376,7 @@ export const connectSocketConnection = () => {
 						screenSharing: false
 					});
 					showToast('error', 'mobile_phone_disconnected');
-					const moileElement = document.getElementById('remote-video');
+					const moileElement = (window.mereos?.shadowRoot || document).getElementById('remote-video');
 					if (moileElement) {
 						moileElement.remove();
 					}
@@ -650,6 +661,7 @@ const handleDeviceLost = async (kind, isUserDisabled = false, track, trackType) 
 			const userRemoteVideo = container.querySelector('#webcam-container');
 			if (userRemoteVideo) {
 				userRemoteVideo.style.display = 'none';
+				userRemoteVideo.cleanupDrag?.();
 				userRemoteVideo.remove();
 			}
 
@@ -782,31 +794,31 @@ const runDeviceLostCheck = async (track, trackType) => {
 		}
 	} catch { }
 
-	const mst = track.mediaStreamTrack;
-	const deviceId = getTrackDeviceId(track);
+	// With pause/resume the published camera track is a canvas copy that never ends and has
+	// no device id, so check the real camera track behind it.
+	const deviceMst = getDeviceMediaTrack(track, permissionType);
+	const deviceId = deviceMst?.getSettings?.()?.deviceId || getTrackDeviceId(track);
 
-	if (mst && mst.readyState === 'ended') {
+	if (deviceMst && deviceMst.readyState === 'ended') {
 		if (permissionType === 'camera') {
 			try {
-				const camStatus = await navigator.permissions.query({ name: 'camera' });
-				if (camStatus.state !== 'denied') {
-					await probeExactDevice(kind, deviceId);
-					await restoreIndependentVideoTrack(track);
-					return;
-				}
-			} catch (restoreError) {
-				if (restoreError?.name === 'NotAllowedError' || restoreError?.name === 'PermissionDeniedError') {
+				await probeExactDevice(kind, deviceId);
+				// Shows the "camera lost" modal itself if the restore fails.
+				await restoreIndependentVideoTrack(track);
+			} catch (probeError) {
+				if (probeError?.name === 'NotAllowedError' || probeError?.name === 'PermissionDeniedError') {
 					await handlePermissionDeniedDuringSession('camera');
-					return;
+				} else {
+					await handleDeviceLost(kind, false, track, trackType);
 				}
 			}
-		}
-
-		const present = await isDevicePresent(kind, deviceId);
-		if (!present) {
-			await handleDeviceLost(kind, false, track, trackType);
 			return;
 		}
+
+		// A dead microphone track never comes back on its own: the candidate reconnects it from the modal.
+		const present = await isDevicePresent(kind, deviceId);
+		await handleDeviceLost(kind, present, track, trackType);
+		return;
 	}
 
 	try {
@@ -818,9 +830,20 @@ const runDeviceLostCheck = async (track, trackType) => {
 			await handlePermissionDeniedDuringSession(permissionType);
 		} else if (probeError.name === 'NotReadableError' || probeError.message === 'DeviceUnavailable') {
 			await handleDeviceLost(kind, true, track, trackType);
+		} else if (probeError.name === 'NotFoundError' || probeError.name === 'OverconstrainedError') {
+			await handleDeviceLost(kind, false, track, trackType);
 		}
 		sentryExceptioMessage(probeError, { type: 'error', message: probeError.name });
 	}
+};
+
+const getDeviceMediaTrack = (track, permissionType) => {
+	if (permissionType === 'camera'
+		&& track === window.mereos?.sessionTwilioVideoTrack
+		&& window.mereos?.sessionVideoMediaTrack) {
+		return window.mereos.sessionVideoMediaTrack;
+	}
+	return track.mediaStreamTrack;
 };
 
 const setupTrackStoppedListeners = (track, trackType) => {
@@ -832,8 +855,14 @@ const setupTrackStoppedListeners = (track, trackType) => {
 		void runDeviceLostCheck(track, trackType);
 	};
 
+	// Pause disables the microphone on purpose; probing it then can fail on exclusive-mode
+	// devices and wrongly show "microphone lost".
+	const onDisabled = () => {
+		if (!isRecordingPaused) onDeviceIssue();
+	};
+
 	track.on('stopped', onDeviceIssue);
-	track.on('disabled', onDeviceIssue);
+	track.on('disabled', onDisabled);
 
 	const mst = track.mediaStreamTrack;
 	let onMstEnded;
@@ -842,7 +871,7 @@ const setupTrackStoppedListeners = (track, trackType) => {
 		mst.addEventListener('ended', onMstEnded);
 	}
 
-	trackStoppedListeners.set(track, { onDeviceIssue, onMstEnded });
+	trackStoppedListeners.set(track, { onDeviceIssue, onDisabled, onMstEnded });
 };
 
 const removeStoppedListener = (track) => {
@@ -852,7 +881,7 @@ const removeStoppedListener = (track) => {
 			try { track.off('stopped', handlers); } catch { }
 		} else {
 			try { track.off('stopped', handlers.onDeviceIssue); } catch { }
-			try { track.off('disabled', handlers.onDeviceIssue); } catch { }
+			try { track.off('disabled', handlers.onDisabled || handlers.onDeviceIssue); } catch { }
 			if (handlers.onMstEnded && track.mediaStreamTrack) {
 				try {
 					track.mediaStreamTrack.removeEventListener('ended', handlers.onMstEnded);
@@ -955,7 +984,7 @@ const publishCanvasVideoTrack = async (room, preAcquiredStream = null) => {
 	window.mereos.pauseCanvasState = pauseState;
 
 	const renderFrame = () => {
-		drawPausedFrame(ctx, videoEl, width, height, Boolean(window.mereos.recordingPaused), i18next.t('recording_paused'));
+		drawPausedFrame(ctx, videoEl, width, height, isRecordingPaused, i18next.t('recording_paused'));
 	};
 	renderFrame();
 	const stopTicker = startFrameTicker(renderFrame, CANVAS_CAPTURE_FPS);
@@ -1056,7 +1085,7 @@ const runCanvasScreenTrackSetup = async (room, screenStream) => {
 
 	const renderFrame = () => {
 		try {
-			if (window.mereos.recordingPaused) {
+			if (isRecordingPaused) {
 				drawPausedSlate(ctx, width, height, i18next.t('recording_paused'));
 			} else {
 				pauseState.frameSource?.draw(ctx, width, height);
@@ -1071,8 +1100,6 @@ const runCanvasScreenTrackSetup = async (room, screenStream) => {
 	const canvasStream = canvas.captureStream(CANVAS_CAPTURE_FPS);
 	const canvasScreenTrack = canvasStream.getVideoTracks()[0];
 
-	// Watchdog: if the canvas is black while the share itself has a picture, only the canvas copy
-	// broke, so replace the frame reader (up to a few times) instead of recording a black screen.
 	const watchdogTimeouts = [];
 	let watchdogInterval = null;
 	let watchdogInFlight = false;
@@ -1104,11 +1131,24 @@ const runCanvasScreenTrackSetup = async (room, screenStream) => {
 	};
 
 	const checkBlackFrames = async () => {
-		if (captureCleanedUp || watchdogInFlight || window.mereos.recordingPaused) return;
-		if (!pauseState.frameSource) return;
+		if (captureCleanedUp || watchdogInFlight || isRecordingPaused) return;
 
 		watchdogInFlight = true;
 		try {
+			// A failed rebuild leaves no frame source; retry instead of going quiet with a frozen screen.
+			if (!pauseState.frameSource) {
+				if (pauseState.rebuildCount < SCREEN_WATCHDOG_MAX_REBUILDS) {
+					pauseState.rebuildCount += 1;
+					if (await rebuildFrameSource()) return;
+				}
+				if (pauseState.rebuildCount >= SCREEN_WATCHDOG_MAX_REBUILDS && !pauseState.gaveUpReported) {
+					pauseState.gaveUpReported = true;
+					registerEvent({ eventType: 'error', notify: false, eventName: 'screen_recording_frame_source_lost' });
+					sentryExceptioMessage(new Error('screen_recording_frame_source_lost'), { type: 'error', message: 'Screen capture could not be rebuilt' });
+				}
+				return;
+			}
+
 			if (!sampleCanvasPixels(ctx, width, height).canvasBlack) {
 				blackReported = false;
 				return;
@@ -1117,9 +1157,6 @@ const runCanvasScreenTrackSetup = async (room, screenStream) => {
 			const sourceSample = await sampleSourcePixels(rawScreenTrack);
 			if (captureCleanedUp) return;
 
-			// Once per black stretch, so intermittent black recordings leave a trace in the session
-			// events: sourceBlack true = the shared screen itself was black (lock screen, UAC, DRM),
-			// false = only our canvas copy was, null = couldn't sample the share.
 			if (!blackReported) {
 				blackReported = true;
 				registerEvent({
@@ -1155,8 +1192,6 @@ const runCanvasScreenTrackSetup = async (room, screenStream) => {
 	};
 
 	pauseState.canvasStream = canvasStream;
-	// Stops drawing only. The candidate's screen share and the published canvas track are left to
-	// the callers (reshare unpublishes the old track, stop_session releases everything).
 	pauseState.cleanup = () => {
 		captureCleanedUp = true;
 		stopWatchdog();
@@ -1178,7 +1213,6 @@ const runCanvasScreenTrackSetup = async (room, screenStream) => {
 
 		return { publication, canvasStream };
 	} catch (error) {
-		// Publishing failed: don't leave the render loop and frame reader running.
 		pauseState.cleanup();
 		canvasScreenTrack.stop();
 		if (window.mereos.pauseScreenCanvasState === pauseState) {
@@ -1188,8 +1222,6 @@ const runCanvasScreenTrackSetup = async (room, screenStream) => {
 	}
 };
 
-// A Twilio reconnect can come back without the screen track. Nothing republished it, so the rest
-// of the screen recording was missing (black) although the candidate was still sharing.
 const republishScreenTrackIfMissing = async (room, pauseAndResumeEnabled) => {
 	if (room.state !== 'connected') return;
 
@@ -1200,7 +1232,6 @@ const republishScreenTrackIfMissing = async (room, pauseAndResumeEnabled) => {
 	const screenStream = window.mereos?.newStream;
 	const screenTrack = screenStream?.getVideoTracks()[0];
 	if (screenTrack?.readyState !== 'live') {
-		// The share itself ended; its 'ended' handler already asks the candidate to share again.
 		registerEvent({ eventType: 'error', notify: false, eventName: 'screen_recording_lost_after_reconnect' });
 		return;
 	}
@@ -1271,6 +1302,7 @@ const restoreIndependentVideoTrack = async (deadTrack = null) => {
 	}
 
 	window.mereos.isRestoringVideoTrack = true;
+	let restoreFailure = null;
 
 	try {
 		if (deadTrack) {
@@ -1288,25 +1320,45 @@ const restoreIndependentVideoTrack = async (deadTrack = null) => {
 			? await publishCanvasVideoTrack(room)
 			: await publishIndependentVideoTrack(room);
 		const twilioStream = canvasStream || new MediaStream([localVideoTrack.mediaStreamTrack]);
-
-		if (secureFeatures?.entities?.filter((entity) => aiEventsFeatures.includes(entity.key))?.length) {
-			await startAIWebcam(room, twilioStream);
-		} else {
-			await setupWebcam(twilioStream);
-		}
+		await showCameraView(room, twilioStream, secureFeatures);
 
 		stopUnusedMediaStreamTracks(videoStream, [rawVideoTrack]);
 
 		const cameraRecordings = [
-			...(session.user_video_name || []),
+			...(convertDataIntoParse('session')?.user_video_name || []),
 			publication.trackSid,
 		];
 		updatePersistData('session', { user_video_name: cameraRecordings });
 	} catch (error) {
 		logger.error('Failed to restore independent video track:', error);
+		registerEvent({ eventType: 'error', notify: false, eventName: 'camera_restore_failed', errorMessage: error?.message });
+		restoreFailure = error;
 	} finally {
 		window.mereos.isRestoringVideoTrack = false;
 	}
+
+	// Without this the camera stays missing with no modal, event or callback.
+	if (restoreFailure) {
+		const isPermissionError = restoreFailure.name === 'NotAllowedError' || restoreFailure.name === 'PermissionDeniedError';
+		if (isPermissionError) {
+			await handlePermissionDeniedDuringSession('camera');
+		} else {
+			await handleDeviceLost('video', restoreFailure.name === 'NotReadableError', deadTrack || { name: '', kind: 'video' }, 'camera');
+		}
+	}
+};
+
+// Shows the camera preview, with AI detection when enabled. If AI can't start, the preview
+// is still shown so the candidate sees their camera.
+const showCameraView = async (room, twilioStream, secureFeatures) => {
+	if (secureFeatures?.entities?.filter((entity) => aiEventsFeatures.includes(entity.key))?.length) {
+		const aiResult = await startAIWebcam(room, twilioStream);
+		if (aiResult?.success !== false) return aiResult;
+		await setupWebcam(twilioStream);
+		return aiResult;
+	}
+	await setupWebcam(twilioStream);
+	return { success: true };
 };
 
 const restoreIndependentVideoTrackIfNeeded = async () => {
@@ -1388,13 +1440,201 @@ const buildReconnectMediaConstraints = (reconnectType, secureFeatures) => {
 	return { mediaConstraints, needsVideo, needsAudio };
 };
 
+// Network-quality, reconnect and disconnect handling for the session room. Also used for a
+// room created by Reconnect, which would otherwise never detect a later disconnect.
+const attachRoomLifecycleHandlers = (room, secureFeatures, pauseAndResumeEnabled) => {
+	const localParticipant = room?.localParticipant;
+
+	// Report only when the connection drops into "poor", not on every 1↔2 flicker, which
+	// otherwise sends hundreds of events on a flaky connection.
+	let isNetworkPoor = false;
+	localParticipant.on('networkQualityLevelChanged', (level) => {
+		const poor = level <= 2;
+		const becamePoor = poor && !isNetworkPoor;
+		isNetworkPoor = poor;
+		if (becamePoor) {
+			if (window.mereos.startRecordingCallBack) {
+				window.mereos.startRecordingCallBack({
+					type: 'error',
+					message: 'slow_internet_detected',
+					code: 40013
+				});
+			}
+
+			registerEvent({ eventType: 'error', notify: false, eventName: 'slow_internet_detected' });
+
+			// showToast('error','your_internet_is_very_slow_please_make_sure_you_have_stable_network_quality');
+		}
+	});
+
+	attachTrackMonitoring(room);
+
+	const handleReconnecting = async (error) => {
+		if (
+			error?.message?.includes('Media connection failed') ||
+			error?.message?.includes('Media activity')
+		) {
+			registerEvent({
+				notify: false,
+				eventName: 'media_connection_failed',
+			});
+			if (window.mereos.startRecordingCallBack) {
+				window.mereos.startRecordingCallBack({
+					type: 'error',
+					message: 'media_connection_failed',
+					code: 40056
+				});
+			}
+			showToast('error', 'internet_connection_lost');
+			isMediaError = true;
+		} else if (
+			error?.message?.includes('Signaling connection disconnected')
+		) {
+			registerEvent({
+				notify: false,
+				eventName: 'signaling_connection_disconnected',
+			});
+			if (window.mereos.startRecordingCallBack) {
+				window.mereos.startRecordingCallBack({
+					type: 'error',
+					message: 'signaling_connection_disconnected',
+					code: 40057
+				});
+			}
+			showToast('error', 'reconnecting_signaling_connection');
+			isSignalingError = true;
+		} else {
+			if (window.mereos.startRecordingCallBack) {
+				window.mereos.startRecordingCallBack({
+					type: 'success',
+					message: 'video_recording_reconnecting',
+					code: 50019
+				});
+			}
+			registerEvent({
+				notify: false,
+				eventName: 'video_recording_reconnecting',
+			});
+		}
+	};
+
+	const handleDisconnected = async () => {
+		if (window.mereos?.isReleasingMedia || window.mereos?.isStoppingSession) {
+			return;
+		}
+
+		if (window.mereos?.lostPermissionTypes?.size > 0) {
+			logger.warn('Twilio room disconnected during recoverable permission loss');
+			return;
+		}
+
+		cleanupLocalVideo();
+		registerEvent({
+			notify: false,
+			eventName: 'video_recording_disconnected',
+		});
+
+		updatePersistData('session', {
+			sessionStatus: 'Terminated'
+		});
+
+		if (findConfigs(['mobile_proctoring'], secureFeatures?.entities).length > 0) {
+			updatePersistData('preChecksSteps', {
+				mobileConnection: false,
+				screenSharing: false
+			});
+			showToast('error', 'mobile_phone_disconnected');
+			if (window.mereos.startRecordingCallBack) {
+				window.mereos.startRecordingCallBack({
+					type: 'error',
+					message: 'mobile_phone_disconnected_during_assessment',
+					code: 40058
+				});
+			}
+		} else {
+			updatePersistData('preChecksSteps', {
+				screenSharing: false,
+			});
+		}
+		if (window.mereos.startRecordingCallBack) {
+			window.mereos.startRecordingCallBack({
+				type: 'error',
+				message: 'web_internet_connection_disconnected',
+				code: 40014
+			});
+			window.mereos.recordingStart = false;
+		}
+		forceClosure();
+	};
+
+	const handleReconnected = async () => {
+		if (room.state === 'connected' && isMediaError) {
+			showToast('success', 'internet_connection_recovered');
+			isMediaError = false;
+		}
+		if (room.state === 'connected' && isSignalingError) {
+			showToast('success', 'signaling_connection_reconnected');
+			isSignalingError = false;
+		}
+		registerEvent({
+			notify: false,
+			eventName: 'video_recording_reconnected',
+		});
+		if (window.mereos.startRecordingCallBack) {
+			window.mereos.startRecordingCallBack({
+				type: 'success',
+				message: 'video_recording_reconnected',
+				code: 50020
+			});
+		}
+		if (findConfigs(['record_screen'], secureFeatures?.entities).length) {
+			await republishScreenTrackIfMissing(room, pauseAndResumeEnabled);
+		}
+	};
+
+	room.on('reconnected', handleReconnected);
+	room.on('disconnected', handleDisconnected);
+	room.on('reconnecting', handleReconnecting);
+};
+
+const ROOM_RECONNECT_WAIT_MS = 30000;
+
+// Twilio retries a dropped connection by itself; give it time instead of tearing the room
+// (and the screen recording on it) down.
+const waitForRoomReconnect = (room) => new Promise((resolve) => {
+	if (room.state !== 'reconnecting') {
+		resolve();
+		return;
+	}
+	const done = () => {
+		clearTimeout(timer);
+		room.off('reconnected', done);
+		room.off('disconnected', done);
+		resolve();
+	};
+	const timer = setTimeout(done, ROOM_RECONNECT_WAIT_MS);
+	room.on('reconnected', done);
+	room.on('disconnected', done);
+});
+
 const ensureActiveRoom = async (session) => {
 	const existing = window.mereos?.roomInstance;
+	if (existing?.state === 'reconnecting') {
+		await waitForRoomReconnect(existing);
+	}
 	if (existing?.state === 'connected') {
 		return existing;
 	}
 
 	if (existing) {
+		// Disconnecting stops every published track; without pause/resume the screen track is the
+		// candidate's real share, so take it off the old room first and republish it below.
+		for (const { track } of Array.from(existing.localParticipant?.videoTracks?.values() || [])) {
+			if (!track?.name?.includes('screen-share')) continue;
+			try {
+				await existing.localParticipant.unpublishTrack(track);
+			} catch { /* room already gone */ }
+		}
 		await stopRoomMediaAndDisconnect(existing);
 		window.mereos.roomInstance = null;
 		window.mereos.sessionTwilioAudioTrack = null;
@@ -1406,6 +1646,7 @@ const ensureActiveRoom = async (session) => {
 
 	const room = await TwilioVideo.connect(session.twilioToken, {
 		preferredVideoCodecs: 'auto',
+		networkQuality: { local: 3, remote: 3 },
 		audio: false,
 		video: false,
 	});
@@ -1417,7 +1658,16 @@ const ensureActiveRoom = async (session) => {
 		room_id: room?.sid,
 		sessionStatus: 'Attending',
 	});
-	attachTrackMonitoring(room);
+
+	const secureFeatures = getSecureFeatures();
+	const pauseAndResumeEnabled = findConfigs(['pause_and_resume'], secureFeatures?.entities).length > 0;
+	attachRoomLifecycleHandlers(room, secureFeatures, pauseAndResumeEnabled);
+	registerEvent({ eventType: 'error', notify: false, eventName: 'session_room_recreated' });
+
+	// The old room's screen track went with it.
+	if (findConfigs(['record_screen'], secureFeatures?.entities).length) {
+		await republishScreenTrackIfMissing(room, pauseAndResumeEnabled);
+	}
 	return room;
 };
 
@@ -1438,9 +1688,6 @@ const hasLiveDeviceTrack = (publications) => Array.from(publications?.values() |
 		&& !track.name?.includes('screen-share')
 		&& track.mediaStreamTrack?.readyState === 'live');
 
-// Track listeners are attached only after start_session has published everything, so a camera or
-// microphone disabled mid-start ends its track unnoticed and the session "starts" without it (and
-// its recording never exists, so get_SID can't find it). Returns the lost permission type, if any.
 const findDeviceLostDuringStart = async (room, secureFeatures) => {
 	if (!room?.localParticipant) return null;
 
@@ -1455,8 +1702,6 @@ const findDeviceLostDuringStart = async (room, secureFeatures) => {
 	return null;
 };
 
-// Same handling as a permission error while publishing: a lost microphone with a working camera
-// keeps the room and waits for Reconnect; anything else restarts the full start after Reconnect.
 const handleDeviceLostDuringStart = async (room, permissionType) => {
 	registerEvent({ eventType: 'error', notify: false, eventName: `${permissionType}_lost_during_session_start` });
 	if (permissionType === 'microphone' && hasActiveVideoTrack(room)) {
@@ -1479,11 +1724,7 @@ const restoreCameraViewFromRoom = async (room, secureFeatures) => {
 	if (!localVideoTrack) return;
 
 	const twilioStream = new MediaStream([localVideoTrack.mediaStreamTrack]);
-	if (secureFeatures?.entities?.filter((entity) => aiEventsFeatures.includes(entity.key))?.length) {
-		await startAIWebcam(room, twilioStream);
-	} else {
-		await setupWebcam(twilioStream);
-	}
+	await showCameraView(room, twilioStream, secureFeatures);
 };
 
 const completePendingSessionStart = async (room, secureFeatures) => {
@@ -1530,16 +1771,9 @@ const reconnectCamera = async () => {
 			|| document.getElementById('permissionModal');
 		reconnectType = modal?.getAttribute('data-permission-type') || 'camera';
 
-		// A start_session still in flight must settle first: startRecording() would otherwise just
-		// join it, and that start finishes without the device the candidate just disabled.
 		await waitForActiveRecordingStart();
 
-		// Permission was denied while start_session was still starting, so the room, the
-		// session record and the screen track were never set up. Re-run the full start;
-		// it reports success or shows this modal again on its own.
 		if (!window.mereos.sessionActive && !window.mereos.pendingSessionStart) {
-			// Only dismiss the modal once the permission is really back; a denial throws into the
-			// catch below, which keeps the modal up and reports 40019.
 			const probeStream = await acquireIndependentMediaStream(reconnectType === 'microphone' ? 'audio' : 'video');
 			stopMediaStreamTracks(probeStream?.getTracks() || []);
 			hidePermissionModal();
@@ -1556,6 +1790,9 @@ const reconnectCamera = async () => {
 		);
 
 		if (!needsVideo && !needsAudio) {
+			// This device isn't recorded in this session; don't leave the button stuck on "reconnecting".
+			window.mereos.lostPermissionTypes?.delete?.(reconnectType);
+			hidePermissionModal();
 			return;
 		}
 
@@ -1600,11 +1837,7 @@ const reconnectCamera = async () => {
 			cameraRecordings.push(publication.trackSid);
 
 			const twilioStream = canvasStream || new MediaStream([localVideoTrack.mediaStreamTrack]);
-			if (secureFeatures?.entities?.filter((entity) => aiEventsFeatures?.includes(entity.key))?.length) {
-				await startAIWebcam(room, twilioStream);
-			} else {
-				await setupWebcam(twilioStream);
-			}
+			await showCameraView(room, twilioStream, secureFeatures);
 			stopUnusedMediaStreamTracks(videoStream, [rawVideoTrack]);
 		}
 
@@ -1657,17 +1890,10 @@ const reconnectCamera = async () => {
 			: [...(window.mereos.lostPermissionTypes || [])].filter((type) => type !== reconnectType));
 
 		if (window.mereos.lostPermissionTypes.size > 0) {
-			// Still missing another permission (e.g. camera fixed, mic still lost) -- keep the
-			// modal up (refreshed for the remaining type) and the badge hidden.
 			showPermissionModal([...window.mereos.lostPermissionTypes][0]);
 		} else {
-			// Confirmed: nothing is still denied. Only now is it safe to actually dismiss the
-			// modal -- see the comment above ensureActiveRoom for why this moved out of the top
-			// of the function.
 			hidePermissionModal();
-			if (!window.mereos.recordingPaused) {
-				// Don't reveal the badge if the candidate was already paused when permission was
-				// lost -- pausing hides it too, and it should stay hidden until they hit Resume.
+			if (!isRecordingPaused) {
 				setCameraBadgeVisibility(true);
 			}
 		}
@@ -1910,7 +2136,11 @@ const startRecordingInternal = async () => {
 						if (secureFeatures?.entities?.filter(entity => aiEventsFeatures.includes(entity.key))?.length) {
 							const aiResult = await startAIWebcam(room, twilioStream);
 							if (aiResult?.success === false) {
-								window.mereos.recordingStart = false;
+								// startAIWebcam already sent 40061. Disconnect so Twilio doesn't keep
+								// recording a session the backend never hears about.
+								await teardownFailedSessionStart({ keepScreenShare: true });
+								// Without this the candidate saw nothing and didn't know to retry.
+								showToast('error', aiResult.isAiModelLoadError ? 'ai_model_failed_to_load' : 'failed_to_start_ai_webcam');
 								return;
 							}
 						} else {
@@ -1918,7 +2148,7 @@ const startRecordingInternal = async () => {
 						}
 
 						cameraRecordings = [
-							...session.user_video_name,
+							...(session?.user_video_name || []),
 							publication.trackSid,
 						];
 
@@ -1936,7 +2166,7 @@ const startRecordingInternal = async () => {
 					try {
 						const { publication } = await publishIndependentAudioTrack(room);
 						audioRecordings = [
-							...session.user_audio_name,
+							...(session?.user_audio_name || []),
 							publication.trackSid,
 						];
 						updatePersistData('session', { user_audio_name: audioRecordings, room_id: room?.sid });
@@ -1976,7 +2206,7 @@ const startRecordingInternal = async () => {
 							});
 							window.mereos.screenTrackPublished = await room.localParticipant.publishTrack(screenTrack);
 						}
-						screenRecordings = [...session.screen_sharing_video_name, window.mereos.screenTrackPublished.trackSid];
+						screenRecordings = [...(session?.screen_sharing_video_name || []), window.mereos.screenTrackPublished.trackSid];
 						updatePersistData('session', { screen_sharing_video_name: screenRecordings });
 					} else {
 						await registerEvent({
@@ -2001,152 +2231,7 @@ const startRecordingInternal = async () => {
 					window.mereos.socket.send(JSON.stringify({ event: 'startRecording', data: 'Web video recording started' }));
 				}
 
-				const localParticipant = room?.localParticipant;
-
-				localParticipant.on('networkQualityLevelChanged', (level) => {
-					if (level <= 2) {
-						if (window.mereos.startRecordingCallBack) {
-							window.mereos.startRecordingCallBack({
-								type: 'error',
-								message: 'slow_internet_detected',
-								code: 40013
-							});
-						}
-
-						registerEvent({ eventType: 'error', notify: false, eventName: 'slow_internet_detected' });
-
-						// showToast('error','your_internet_is_very_slow_please_make_sure_you_have_stable_network_quality');
-					}
-				});
-
-				attachTrackMonitoring(room);
-
-				const handleReconnecting = async (error) => {
-					if (
-						error?.message?.includes('Media connection failed') ||
-						error?.message?.includes('Media activity')
-					) {
-						registerEvent({
-							notify: false,
-							eventName: 'media_connection_failed',
-						});
-						if (window.mereos.startRecordingCallBack) {
-							window.mereos.startRecordingCallBack({
-								type: 'error',
-								message: 'media_connection_failed',
-								code: 40056
-							});
-						}
-						showToast('error', 'internet_connection_lost');
-						isMediaError = true;
-					} else if (
-						error?.message?.includes('Signaling connection disconnected')
-					) {
-						registerEvent({
-							notify: false,
-							eventName: 'signaling_connection_disconnected',
-						});
-						if (window.mereos.startRecordingCallBack) {
-							window.mereos.startRecordingCallBack({
-								type: 'error',
-								message: 'signaling_connection_disconnected',
-								code: 40057
-							});
-						}
-						showToast('error', 'reconnecting_signaling_connection');
-						isSignalingError = true;
-					} else {
-						if (window.mereos.startRecordingCallBack) {
-							window.mereos.startRecordingCallBack({
-								type: 'success',
-								message: 'video_recording_reconnecting',
-								code: 50019
-							});
-						}
-						registerEvent({
-							notify: false,
-							eventName: 'video_recording_reconnecting',
-						});
-					}
-				};
-
-				const handleDisconnected = async () => {
-					if (window.mereos?.isReleasingMedia || window.mereos?.isStoppingSession) {
-						return;
-					}
-
-					if (window.mereos?.lostPermissionTypes?.size > 0) {
-						logger.warn('Twilio room disconnected during recoverable permission loss');
-						return;
-					}
-
-					cleanupLocalVideo();
-					registerEvent({
-						notify: false,
-						eventName: 'video_recording_disconnected',
-					});
-
-					updatePersistData('session', {
-						sessionStatus: 'Terminated'
-					});
-
-					if (findConfigs(['mobile_proctoring'], secureFeatures?.entities).length > 0) {
-						updatePersistData('preChecksSteps', {
-							mobileConnection: false,
-							screenSharing: false
-						});
-						showToast('error', 'mobile_phone_disconnected');
-						if (window.mereos.startRecordingCallBack) {
-							window.mereos.startRecordingCallBack({
-								type: 'error',
-								message: 'mobile_phone_disconnected_during_assessment',
-								code: 40058
-							});
-						}
-					} else {
-						updatePersistData('preChecksSteps', {
-							screenSharing: false,
-						});
-					}
-					if (window.mereos.startRecordingCallBack) {
-						window.mereos.startRecordingCallBack({
-							type: 'error',
-							message: 'web_internet_connection_disconnected',
-							code: 40014
-						});
-						window.mereos.recordingStart = false;
-					}
-					forceClosure();
-				};
-
-				const handleReconnected = async () => {
-					if (room.state === 'connected' && isMediaError) {
-						showToast('success', 'internet_connection_recovered');
-						isMediaError = false;
-					}
-					if (room.state === 'connected' && isSignalingError) {
-						showToast('success', 'signaling_connection_reconnected');
-						isSignalingError = false;
-					}
-					registerEvent({
-						notify: false,
-						eventName: 'video_recording_reconnected',
-					});
-					if (window.mereos.startRecordingCallBack) {
-						window.mereos.startRecordingCallBack({
-							type: 'success',
-							message: 'video_recording_reconnected',
-							code: 50020
-						});
-					}
-					if (findConfigs(['record_screen'], secureFeatures?.entities).length) {
-						await republishScreenTrackIfMissing(room, pauseAndResumeEnabled);
-					}
-				};
-
-				room.on('reconnected', handleReconnected);
-				room.on('disconnected', handleDisconnected);
-				room.on('reconnecting', handleReconnecting);
+				attachRoomLifecycleHandlers(room, secureFeatures, pauseAndResumeEnabled);
 
 			} catch (error) {
 				logger.error('error in startRecording', error);
@@ -2197,7 +2282,6 @@ const startRecordingInternal = async () => {
 			return;
 		}
 	} catch (error) {
-		// Catch-all for lockBrowser, fullscreen init, addSectionSessionRecord, etc.
 		logger.error('Unhandled error in startRecording:', error);
 		await releaseAllMediaStreams();
 		window.mereos.recordingStart = false;
@@ -2260,11 +2344,11 @@ const setupStandalonePauseResumeButton = () => {
 	const button = document.createElement('button');
 	button.id = 'pause-resume-btn';
 	button.className = 'pause-resume-btn pause-resume-btn--standalone';
-	button.textContent = i18next.t(window.mereos.recordingPaused ? 'resume_recording' : 'pause_recording');
+	button.textContent = i18next.t(isRecordingPaused ? 'resume_recording' : 'pause_recording');
 
 	button.addEventListener('click', (e) => {
 		e.stopPropagation();
-		if (window.mereos.recordingPaused) {
+		if (isRecordingPaused) {
 			resumeRecording();
 		} else {
 			pauseRecording();
@@ -2324,11 +2408,11 @@ const pauseRecording = async () => {
 	if (isPauseResumeBusy) return;
 	const room = window.mereos?.roomInstance;
 	const canPause = window.mereos?.pauseCanvasState || window.mereos?.pauseScreenCanvasState;
-	if (!room || !canPause || window.mereos.recordingPaused) return;
+	if (!room || !canPause || isRecordingPaused) return;
 
 	isPauseResumeBusy = true;
 	try {
-		window.mereos.recordingPaused = true;
+		isRecordingPaused = true;
 		room.localParticipant.audioTracks.forEach(({ track }) => {
 			if (!track || track.name?.includes('screen-share')) return;
 			track.disable();
@@ -2338,7 +2422,7 @@ const pauseRecording = async () => {
 		setCameraBadgeVisibility(false);
 		registerEvent({ eventType: 'success', notify: false, eventName: 'recording_paused' });
 	} catch (error) {
-		window.mereos.recordingPaused = false;
+		isRecordingPaused = false;
 		hidePauseModal();
 		setCameraBadgeVisibility(true);
 		sentryExceptioMessage(error, { type: 'error', message: 'Failed to pause recording' });
@@ -2353,11 +2437,11 @@ const resumeRecording = async () => {
 	if (isPauseResumeBusy) return;
 	const room = window.mereos?.roomInstance;
 	const canPause = window.mereos?.pauseCanvasState || window.mereos?.pauseScreenCanvasState;
-	if (!room || !canPause || !window.mereos.recordingPaused) return;
+	if (!room || !canPause || !isRecordingPaused) return;
 
 	isPauseResumeBusy = true;
 	try {
-		window.mereos.recordingPaused = false;
+		isRecordingPaused = false;
 		room.localParticipant.audioTracks.forEach(({ track }) => {
 			if (!track || track.name?.includes('screen-share')) return;
 			track.enable();
@@ -2367,7 +2451,7 @@ const resumeRecording = async () => {
 		setCameraBadgeVisibility(true);
 		registerEvent({ eventType: 'success', notify: false, eventName: 'recording_resumed' });
 	} catch (error) {
-		window.mereos.recordingPaused = true;
+		isRecordingPaused = true;
 		setCameraBadgeVisibility(false);
 		sentryExceptioMessage(error, { type: 'error', message: 'Failed to resume recording' });
 		registerEvent({ eventType: 'error', notify: false, eventName: 'recording_resume_failed', sentryError: true });
@@ -2399,7 +2483,6 @@ const setupWebcam = async (mediaStream) => {
 				webcamContainer = document.createElement('div');
 				webcamContainer.id = 'webcam-container';
 				webcamContainer.className = 'user-videos-remote';
-				// Position it before it is added to the page, so it never shows up anywhere but top-left.
 				Object.assign(webcamContainer.style, {
 					position: 'fixed',
 					top: '20px',
@@ -2420,7 +2503,7 @@ const setupWebcam = async (mediaStream) => {
 
 				const videoHeading = document.createElement('p');
 				videoHeading.className = 'recording-heading';
-				videoHeading.textContent = `${candidateInviteAssessmentSection?.candidate?.name}`;
+				videoHeading.textContent = candidateInviteAssessmentSection?.candidate?.name || '';
 
 				const recordingIcon = document.createElement('div');
 				recordingIcon.className = 'recording-badge-container-header';
@@ -2442,7 +2525,6 @@ const setupWebcam = async (mediaStream) => {
 			remoteVideoRef.classList.add('remote-video');
 			remoteVideoRef.id = 'remote-video';
 
-			// Same sizing as dashboard-candidate's camera box: 200px wide, zoom in steps of 64 up to 600.
 			let currentWidth = 200;
 			const MIN_WIDTH = 200;
 			const MAX_WIDTH = 600;
@@ -2464,7 +2546,6 @@ const setupWebcam = async (mediaStream) => {
 				mediaWrapper.style.display = 'block';
 			}
 
-			// Full width, natural height (no cropping), like the candidate's webcam.
 			const videoElement = document.createElement('video');
 			videoElement.autoplay = true;
 			videoElement.muted = true;
@@ -2488,6 +2569,7 @@ const setupWebcam = async (mediaStream) => {
 			});
 
 			mediaWrapper.appendChild(videoElement);
+			attachVideoSkeleton(videoElement);
 
 			videoElement.play().catch((error) => logger.error('setupWebcam: video.play() failed', error));
 			if (secureFeatures?.entities?.filter(entity => aiEventsFeatures.includes(entity.key))?.length) {
@@ -2496,7 +2578,6 @@ const setupWebcam = async (mediaStream) => {
 
 			let videoFooterContainer = webcamContainer.querySelector('#user-video-footer');
 			if (!videoFooterContainer && cameraViewEnabled) {
-				// Overlaid on the bottom of the video: − on the left, + on the right (styles in startRecordingCSS).
 				videoFooterContainer = document.createElement('div');
 				videoFooterContainer.className = 'user-view-footer';
 				videoFooterContainer.id = 'user-video-footer';
@@ -2509,7 +2590,6 @@ const setupWebcam = async (mediaStream) => {
 				zoomInBtn.className = 'zoom-btns';
 				zoomInBtn.textContent = '+';
 
-				// The video and canvas fill the box width, so only the box needs resizing.
 				const setCameraBoxWidth = (width) => {
 					currentWidth = Math.min(Math.max(width, MIN_WIDTH), MAX_WIDTH);
 					webcamContainer.style.width = `${currentWidth}px`;
@@ -2531,11 +2611,11 @@ const setupWebcam = async (mediaStream) => {
 					const pauseResumeBtn = document.createElement('button');
 					pauseResumeBtn.id = 'pause-resume-btn';
 					pauseResumeBtn.className = 'pause-resume-btn';
-					pauseResumeBtn.textContent = i18next.t(window.mereos.recordingPaused ? 'resume' : 'pause');
+					pauseResumeBtn.textContent = i18next.t(isRecordingPaused ? 'resume' : 'pause');
 
 					pauseResumeBtn.addEventListener('click', (e) => {
 						e.stopPropagation();
-						if (window.mereos.recordingPaused) {
+						if (isRecordingPaused) {
 							resumeRecording();
 						} else {
 							pauseRecording();
@@ -2610,6 +2690,9 @@ const setupWebcam = async (mediaStream) => {
 				webcamContainer.style.cursor = 'move';
 			};
 
+			// The container is reused on every camera restore; drop the previous drag listeners
+			// so they don't pile up on document.
+			webcamContainer.cleanupDrag?.();
 			webcamContainer.addEventListener('mousedown', handleMouseDown);
 			document.addEventListener('mousemove', handleMouseMove);
 			document.addEventListener('mouseup', handleMouseUp);
@@ -2618,7 +2701,9 @@ const setupWebcam = async (mediaStream) => {
 				webcamContainer.removeEventListener('mousedown', handleMouseDown);
 				document.removeEventListener('mousemove', handleMouseMove);
 				document.removeEventListener('mouseup', handleMouseUp);
+				webcamContainer.cleanupDrag = null;
 			};
+			webcamContainer.cleanupDrag = cleanupDrag;
 
 			resolve({
 				videoElement,
@@ -2647,7 +2732,6 @@ const handleVideoResize = (predictions, context) => {
 	});
 };
 
-// Stops the previous detection loop without stopping its camera track (the session still records it).
 const stopAiProcessingLoop = () => {
 	if (window.mereos.aiProcessingInterval) {
 		clearInterval(window.mereos.aiProcessingInterval);
@@ -2660,9 +2744,6 @@ const stopAiProcessingLoop = () => {
 	}
 };
 
-// The camera track to run detection on: the stream this call was given, else the newest live
-// camera publication. Never the room's first publication: after a reconnect that is the screen
-// share or the camera track that just died.
 const findAiCameraTrack = (room, mediaStream) => {
 	const isLive = (track) => track?.readyState === 'live';
 	const givenTrack = mediaStream?.getVideoTracks?.()[0];
@@ -2681,15 +2762,20 @@ const startAIWebcam = async (room, mediaStream) => {
 		const personMissingFeature = findConfigs(['person_missing'], secureFeatures?.entities).length > 0;
 		const objectDetectionFeature = findConfigs(['object_detection'], secureFeatures?.entities).length > 0;
 
-		const net = await loadAiModel();
+		// One retry, like Pre-validation: a dropped download of the model files is usually transient.
+		let net;
+		try {
+			net = await loadAiModel().catch(() => loadAiModel());
+		} catch (modelError) {
+			modelError.isAiModelLoadError = true;
+			throw modelError;
+		}
 
 		const cameraTrack = findAiCameraTrack(room, mediaStream);
 		if (!cameraTrack) {
 			throw new Error('No live camera track available for AI detection');
 		}
 
-		// A reconnect or camera restore starts detection again: don't leave the old loop running on
-		// the old (often dead) track next to the new one.
 		stopAiProcessingLoop();
 
 		const { canvas } = await setupWebcam(mediaStream, window.mereos.shadowRoot);
@@ -2704,35 +2790,47 @@ const startAIWebcam = async (room, mediaStream) => {
 
 		processingVideo.play().catch((error) => logger.error('startAIWebcam: video.play() failed', error));
 
-		await new Promise((resolve) => {
-			processingVideo.onloadedmetadata = () => {
+		// If the camera dies before its first frame, metadata never loads; without a timeout the
+		// whole start (and every Reconnect click waiting on it) hangs forever.
+		await new Promise((resolve, reject) => {
+			const applySize = () => {
+				clearTimeout(timer);
 				processingVideo.width = processingVideo.videoWidth;
 				processingVideo.height = processingVideo.videoHeight;
 				resolve();
 			};
+			const timer = setTimeout(() => {
+				processingVideo.onloadedmetadata = null;
+				reject(new Error('AI camera video did not load'));
+			}, AI_VIDEO_LOAD_TIMEOUT_MS);
+			if (processingVideo.readyState >= 1) {
+				applySize();
+			} else {
+				processingVideo.onloadedmetadata = applySize;
+			}
 		});
 
 		const session = convertDataIntoParse('session');
-		let seconds = session?.quizStartTime ? parseInt((getTimeInSeconds({ isUTC: true }) - session?.quizStartTime) / 1000) : 0;
-		seconds = seconds + 1;
+		// Counted from the clock, not interval ticks: timers slow down in background tabs, which
+		// made violation start/end times drift.
+		const baseSeconds = (session?.quizStartTime ? parseInt((getTimeInSeconds({ isUTC: true }) - session?.quizStartTime) / 1000) : 0) + 1;
+		const loopStartedAt = Date.now();
+		let seconds = baseSeconds;
 		const activeViolations = {
 			multiple_people: null,
 			person_missing: null,
 			object_detected: null
 		};
 
-		// Skip a tick while the previous detection is still running, so slow devices don't pile
-		// detections up.
 		let isDetecting = false;
 		window.mereos.aiProcessingInterval = setInterval(async () => {
-			seconds = seconds + 1;
+			seconds = baseSeconds + 1 + Math.floor((Date.now() - loopStartedAt) / 1000);
 			if (isDetecting) return;
 			isDetecting = true;
 			try {
 				if (processingVideo.readyState !== 4) return;
-				if (window.mereos.recordingPaused) return;
+				if (isRecordingPaused) return;
 
-				// detect() reads the video directly and frees its own tensors.
 				const predictions = await net.detect(processingVideo, AI_MAX_DETECTIONS, AI_MIN_SCORE);
 
 				context.clearRect(0, 0, canvas.width, canvas.height);
@@ -2756,7 +2854,7 @@ const startAIWebcam = async (room, mediaStream) => {
 						}
 					}
 					else if (objectDetectionFeature && PREDICTION.includes(prediction.class)) {
-						log = { ...log, ['object_detected']: (log[prediction.class] || 0) + 1 };
+						log = { ...log, ['object_detected']: (log['object_detected'] || 0) + 1 };
 						detectedObjects.add(prediction.class);
 					}
 				});
@@ -2781,7 +2879,7 @@ const startAIWebcam = async (room, mediaStream) => {
 							aiEvents.push({ ...activeViolations[key], [key]: log[key] });
 						}
 						else {
-							activeViolations[key].time_span += 1;
+							activeViolations[key].time_span = seconds - activeViolations[key].start_time + 1;
 							if (key === 'object_detected' && detectedObjects.size > 0) {
 								const existingObjects = new Set(activeViolations[key].detected_objects || []);
 								detectedObjects.forEach(obj => existingObjects.add(obj));
@@ -2789,7 +2887,9 @@ const startAIWebcam = async (room, mediaStream) => {
 							}
 						}
 
-						if (activeViolations[key].time_span === 10) {
+						// >= rather than ===: with clock-based spans a slow tick can skip past 10.
+						if (activeViolations[key].time_span >= 10 && !activeViolations[key].longNotified) {
+							activeViolations[key].longNotified = true;
 							let message = '';
 							if (key === 'person_missing') {
 								message = 'no_person_detected_for_more_than_10_seconds';
@@ -2855,14 +2955,13 @@ const startAIWebcam = async (room, mediaStream) => {
 				code: 40061,
 			});
 		}
-		if (window.mereos.aiProcessingInterval) {
-			clearInterval(window.mereos.aiProcessingInterval);
-		}
+		stopAiProcessingLoop();
 
 		return {
 			success: false,
 			message: 'Failed to start AI webcam',
-			error: error.message
+			error: error.message,
+			isAiModelLoadError: Boolean(error?.isAiModelLoadError),
 		};
 	}
 };
@@ -2895,6 +2994,7 @@ export const cleanupLocalVideo = () => {
 				canvas.remove();
 			}
 
+			webcamContainer.cleanupDrag?.();
 			webcamContainer.remove();
 		}
 
@@ -2904,7 +3004,9 @@ export const cleanupLocalVideo = () => {
 
 export function VideoChat(room) {
 	const secureFeatures = getSecureFeatures();
-	const session = convertDataIntoParse('session');
+
+	// A mobile reconnect calls VideoChat again; drop the previous connection's boxes first.
+	window.mereos.shadowRoot?.querySelectorAll('#local-video, #remote-video').forEach((element) => element.remove());
 
 	let currentWidth = 200;
 	const aspectRatio = 142 / 180;
@@ -2998,7 +3100,7 @@ export function VideoChat(room) {
 
 		const videoHeading = document.createElement('p');
 		videoHeading.className = 'recording-heading';
-		videoHeading.textContent = `${candidateInviteAssessmentSection?.candidate?.name}`;
+		videoHeading.textContent = candidateInviteAssessmentSection?.candidate?.name || '';
 
 		const recordingIcon = document.createElement('div');
 		recordingIcon.className = 'recording-badge-container-header';
@@ -3123,11 +3225,13 @@ export function VideoChat(room) {
 		});
 
 		participant.on('trackSubscribed', (track) => {
+			// Read storage now, not the copy from when VideoChat ran, or a second track overwrites the first id.
+			const latestSession = convertDataIntoParse('session');
 			if (track.kind === 'video') {
 				attachTrack(track, remoteVideoRef);
 				updatePersistData('session', {
 					mobileRecordings: [
-						...(session.mobileRecordings || []),
+						...(latestSession?.mobileRecordings || []),
 						track.sid
 					],
 				});
@@ -3136,7 +3240,7 @@ export function VideoChat(room) {
 			if (track.kind === 'audio') {
 				updatePersistData('session', {
 					mobileAudios: [
-						...(session.mobileAudios || []),
+						...(latestSession?.mobileAudios || []),
 						track.sid
 					],
 				});
@@ -3160,32 +3264,25 @@ export function VideoChat(room) {
 				handleParticipant(participant);
 			});
 
-			room.on('participantReconnecting', async () => {
-				if (findConfigs(['mobile_proctoring'], secureFeatures?.entities).length > 0) {
-					updatePersistData('preChecksSteps', {
-						mobileConnection: false,
-						screenSharing: false
+			// The phone's connection is retrying. Only warn: releasing media here used to disconnect
+			// the laptop's room too and end the whole recording over a short phone blip. A phone that
+			// is really gone is handled by the socket 'violation' message.
+			room.on('participantReconnecting', () => {
+				showToast('error', findConfigs(['mobile_proctoring'], secureFeatures?.entities).length > 0
+					? 'mobile_phone_disconnected'
+					: 'internet_connection_not_working');
+				registerEvent({ eventType: 'error', notify: false, eventName: 'mobile_participant_reconnecting', eventValue: getDateTime() });
+				if (window.mereos.startRecordingCallBack) {
+					window.mereos.startRecordingCallBack({
+						type: 'error',
+						code: 40015,
+						message: 'mobile_internet_connection_disconnected'
 					});
-					updatePersistData('session', {
-						sessionStatus: 'Terminated'
-					});
-					showToast('error', i18next.t('mobile_phone_disconnected'));
-				} else {
-					updatePersistData('preChecksSteps', {
-						screenSharing: false
-					});
-					showToast('error', i18next.t('internet_connection_not_working'));
 				}
-				await releaseAllMediaStreams();
-				setTimeout(() => {
-					if (window.mereos.startRecordingCallBack) {
-						window.mereos.startRecordingCallBack({
-							type: 'error',
-							code: 40015,
-							message: 'mobile_internet_connection_disconnected'
-						});
-					}
-				}, 4000);
+			});
+
+			room.on('participantReconnected', () => {
+				registerEvent({ eventType: 'success', notify: false, eventName: 'mobile_participant_reconnected', eventValue: getDateTime() });
 			});
 
 			room.on('participantConnected', (participant) => {
@@ -3240,7 +3337,7 @@ export const stopAllRecordings = async () => {
 		window.mereos.pauseScreenCanvasState = null;
 	}
 
-	window.mereos.recordingPaused = false;
+	isRecordingPaused = false;
 	hidePauseModal();
 
 	cleanupLocalVideo();
@@ -3249,14 +3346,12 @@ export const stopAllRecordings = async () => {
 	try {
 		const secureFeatures = getSecureFeatures();
 		const session = convertDataIntoParse('session');
-		const isManualStop = Boolean(window.mereos?.isStoppingSession);
-		const finalSessionStatus = isManualStop || session?.sessionStatus !== 'Terminated'
-			? 'Completed'
-			: 'Terminated';
+		// stopRecording always sets isStoppingSession, so it can't be used here: a session that was
+		// already terminated (disconnect, force closure, failed start) must stay Terminated.
+		const finalSessionStatus = session?.sessionStatus === 'Terminated' ? 'Terminated' : 'Completed';
 
-		document.removeEventListener('visibilitychange', () => { });
-		document.removeEventListener('beforeunload', () => { });
-		window.removeEventListener('beforeunload', () => { });
+		// The visibility/blur listeners are removed by unlockBrowserFromContent below.
+		window.removeEventListener('beforeunload', detectPageRefreshCallback);
 		window.removeEventListener('popstate', detectBackButtonCallback);
 		enableCopyPasteCut();
 		enableTextHighlighting();

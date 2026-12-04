@@ -1,4 +1,5 @@
 import i18next from 'i18next';
+import { attachImageSkeleton } from '../utils/skeleton';
 import { 
 	convertDataIntoParse,
 	detectMultipleScreens, 
@@ -547,6 +548,7 @@ export const IdentityVerificationScreenFive = async (tabContent) => {
 		
 		const stepsPlaceholder = tabContent.querySelector('.steps-container');
 		stepsPlaceholder.appendChild(stepsContainer);
+		attachImageSkeleton(tabContent.querySelector('.screen-share-dummy'), 'screen-share-skeleton');
 
 		updateScreenNotice(tabContent.querySelector('.screen-share-container'));
 

@@ -1,5 +1,5 @@
 import i18next from 'i18next';
-import { addSectionSessionRecord, cleanupZendeskWidget, convertDataIntoParse, getAuthenticationToken, getSecureFeatures, getVideoIdForStep, handlePreChecksRedirection, initializeI18next, loadNotyfCss, loadZendeskWidget, logger, normalizeLanguage, registerEvent, resetSessionAttemptFlags, sentryExceptioMessage, setChatOpenState, showToast, updatePersistData, updateThemeColor } from '../utils/functions';
+import { addSectionSessionRecord, cleanupZendeskWidget, convertDataIntoParse, getAuthenticationToken, getSecureFeatures, getVideoIdForStep, handlePreChecksRedirection, initializeI18next, loadNotyfCss, loadZendeskWidget, logger, normalizeLanguage, registerEvent, resetSessionAttemptFlags, sentryExceptioMessage, setChatOpenState, showToast, switchLanguageWithTransition, updatePersistData, updateThemeColor } from '../utils/functions';
 import { browserSecurityCss, examPreprationCss,identityCardCss,identityStepsCss,IdentityVerificationScreenFiveCss,IdentityVerificationScreenFourCss,IdentityVerificationScreenOneCss,IdentityVerificationScreenThreeCss,IdentityVerificationScreenTwoCss,  MobileProctoringCss,  modalCss, preValidationCss, spinner, startRecordingCSS, systemDiagnosticCss, systemRequirementCss } from '../utils/styles';
 import { ASSET_URL, SYSTEM_REQUIREMENT_STEP, examPreparationSteps, languages, systemDiagnosticSteps, preChecksSteps, BROWSER_SECURTIY_STEP } from '../utils/constant';
 import { IdentityCardRequirement } from '../IdentityCardRequirement';
@@ -13,6 +13,7 @@ import { IdentityVerificationScreenFour } from '../IdentityVerificationScreenFou
 import { PrevalidationInstructions } from '../PrevalidationInstructions';
 import { ExamPreparation } from '../ExamPreparation';
 import Talk from 'talkjs';
+import { removeScreenSkeleton, showScreenSkeleton, skeletonCss } from '../utils/skeleton';
 import { changeCandidateAssessmentStatus } from '../services/candidate-assessment.services';
 import { SystemRequirement } from '../SystemRequirement';
 import interact from 'interactjs';
@@ -58,6 +59,7 @@ export const initShadowDOM = () => {
 		const mainStylying = document.createElement('style');
 		mainStylying.textContent = `
 			${spinner}
+			${skeletonCss}
 			${examPreprationCss} 
 			${modalCss} 
 			${systemDiagnosticCss} 
@@ -351,7 +353,6 @@ const navigate = (newTabId) => {
 	showTab(newTabId);
 };
 
-// The header is rebuilt on every tab change; keep a single outside-click listener on document.
 let closeLanguageDropdownOnOutsideClick = null;
 
 const renderLanguageOptions = (selectedLanguage) => languages.map((lang, index) => {
@@ -433,11 +434,7 @@ const createLanguageDropdown = (currentStep) => {
           <div class="help-dropdown-content">
             <h3>${i18next.t('need_help')}</h3>
             <div class="video-wrapper" style="position: relative;">
-              <div class="new-spinner video-spinner" style="display: flex;">
-                <div class='bounce1'></div>
-                <div class='bounce2'></div>
-                <div class='bounce3'></div>
-              </div>
+              <span class="skeleton-bone video-spinner help-video-skeleton" aria-hidden="true" style="display: flex;"></span>
               <video
                 class="help-video"
                 src="${VIDEO_URL || ''}"
@@ -471,7 +468,9 @@ const createLanguageDropdown = (currentStep) => {
 	const selectLanguage = (selectedLang) => {
 		setLanguageDropdownOpen(false);
 
-		i18next.changeLanguage(selectedLang.keyword)
+		if (i18next.language === selectedLang.keyword) return;
+
+		switchLanguageWithTransition(() => i18next.changeLanguage(selectedLang.keyword)
 			.then(() => {
 				const languageName = i18next.t(selectedLang.value);
 				flagImg.src = selectedLang.src;
@@ -488,7 +487,7 @@ const createLanguageDropdown = (currentStep) => {
 				if (helpDropdownTitle) {
 					helpDropdownTitle.textContent = i18next.t('need_help');
 				}
-			})
+			}))
 			.catch(err => logger.error(err));
 
 		if (typeof window?.mereos?.globalCallback === 'function') {
@@ -529,8 +528,6 @@ const createLanguageDropdown = (currentStep) => {
 		}
 	});
 
-	// The shadow root is 'closed', so a document listener can't see which shadow node was
-	// clicked (composedPath() hides them). Instead, mark clicks that pass through the menu.
 	const clicksInsideMenu = new WeakSet();
 	menu.addEventListener('click', (e) => {
 		clicksInsideMenu.add(e);
@@ -714,9 +711,6 @@ function closeModal() {
 	}
 	const { modal } = window.mereos.dom;
 	window.mereos.precheckCompleted = true;
-	// During a running session this modal only closes after a screen reshare. Screen Five
-	// reports that as 'screen_shared_again'; sending 'precheck_completed' again would make
-	// integrators call start_session a second time for a session that is already running.
 	if (typeof window?.mereos?.globalCallback === 'function' && !window.mereos.sessionActive) {
 		window.mereos.globalCallback({ type:'success',message: 'precheck_completed',code:50001 });
 	}
@@ -795,6 +789,10 @@ const showTab = async (tabId, callback) => {
 			}
 		});
 
+		if (isFeatureAllowed) {
+			showScreenSkeleton(window.mereos.shadowRoot.getElementById(tabId), tabId, i18next.t('loading'));
+		}
+
 		if (tabId === 'ExamPreparation') {
 			if (!isFeatureAllowed) {
 				navigate('IdentityCardRequirement');
@@ -872,6 +870,7 @@ const showTab = async (tabId, callback) => {
 			return;
 		}
 	} catch (e) {
+		removeScreenSkeleton(window.mereos.shadowRoot?.getElementById(tabId));
 		sentryExceptioMessage(e,{
 			type: 'error', 
 			message: 'Error in Show Tab', 
@@ -975,7 +974,6 @@ function checkToken() {
 			closeModalOnce();
 		}
 	} catch (error) {
-		// Runs on a timer: never let one failure throw every 2s (and flood Sentry).
 		console.error('Error in checkToken', error);
 	}
 }
@@ -994,10 +992,6 @@ const handleTokenStorageChange = (event) => {
 	}
 };
 
-// This module starts timers/listeners on import, and they live on window. When the module is
-// evaluated again (dev hot reload, or the library loaded twice), remove the previous instance's
-// ones first. Otherwise the old interval keeps calling into a stale, half-initialised module and
-// throws "Cannot access 'convertDataIntoParse' before initialization" every 2 seconds.
 const startTokenCheck = () => {
 	window.mereos = window.mereos || {};
 

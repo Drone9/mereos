@@ -4,7 +4,9 @@ import {
 	preChecksSteps,
 	SYSTEM_REQUIREMENT_STEP,
 	systemDiagnosticSteps,
-	BASE_URL
+	BASE_URL,
+	EXTENSIONS_LIST_URL,
+	MEREOS_STORAGE_KEYS
 } from './constant';
 import { addSectionSession, editSectionSession } from '../services/sessions.service';
 import { getRecordingSid } from '../services/twilio.services';
@@ -68,9 +70,8 @@ export const forceClosure = async () => {
 				const isOnline = navigator.onLine;
 				const updatedSession = convertDataIntoParse('session');
 
-				document.removeEventListener('visibilitychange', () => { });
-				document.removeEventListener('beforeunload', () => { });
-				window.removeEventListener('beforeunload', () => { });
+				window.removeEventListener('beforeunload', detectPageRefreshCallback);
+				removeUnfocusListener();
 
 				if (!isOnline) {
 					if (window.mereos.socket && window.mereos.socket.readyState === WebSocket.OPEN) {
@@ -144,7 +145,8 @@ export const resetSessionData = () => {
 		window.mereos.aiProcessingInterval = null;
 	}
 
-	localStorage.clear();
+	// Only our own keys: clear() also wiped the host site's storage.
+	MEREOS_STORAGE_KEYS.forEach((key) => localStorage.removeItem(key));
 
 	window.mereos.forceClosureTriggered = false;
 
@@ -1301,6 +1303,58 @@ export const releaseAllMediaStreams = async (options = {}) => {
 		mereos.isReleasingMedia = false;
 		releasingMediaStreams = null;
 	}
+};
+
+// An element with id="mereos" on the page (e.g. added by the Mereos extension) makes window.mereos
+// resolve to that element, so replace it with the library's own object.
+export const ensureMereosGlobal = () => {
+	if (!window.mereos || window.mereos instanceof Node) {
+		window.mereos = {};
+	}
+	return window.mereos;
+};
+
+const EXTENSIONS_LIST_TIMEOUT_MS = 8000;
+const EXTENSIONS_LIST_MAX_RETRIES = 2;
+const EXTENSIONS_LIST_RETRY_DELAY_MS = 500;
+let extensionsListCache = null;
+let extensionsListPromise = null;
+
+const fetchExtensionsList = async (attempt = 0) => {
+	const controller = new AbortController();
+	const timeoutId = setTimeout(() => controller.abort(), EXTENSIONS_LIST_TIMEOUT_MS);
+	try {
+		const response = await fetch(EXTENSIONS_LIST_URL, { cache: 'no-cache', signal: controller.signal });
+		if (!response.ok) {
+			throw new Error(`Failed to fetch extensions list: ${response.status}`);
+		}
+		return await response.json();
+	} catch (error) {
+		if (attempt < EXTENSIONS_LIST_MAX_RETRIES) {
+			await new Promise(resolve => setTimeout(resolve, EXTENSIONS_LIST_RETRY_DELAY_MS * (attempt + 1)));
+			return fetchExtensionsList(attempt + 1);
+		}
+		throw error;
+	} finally {
+		clearTimeout(timeoutId);
+	}
+};
+
+export const getExtensionsList = async () => {
+	if (extensionsListCache) return extensionsListCache;
+
+	if (!extensionsListPromise) {
+		extensionsListPromise = fetchExtensionsList()
+			.then((data) => {
+				extensionsListCache = data;
+				return data;
+			})
+			.catch((error) => {
+				extensionsListPromise = null;
+				throw error;
+			});
+	}
+	return extensionsListPromise;
 };
 
 export const authenticatedRequest = async (apiCall, params = null) => {
@@ -2488,6 +2542,69 @@ const logWithStyle = (message, style, object = null) => {
 	}
 };
 
+// Language switch "morph", same as dashboard-candidate: the old text blurs and fades out while the
+// new text sharpens in, using the View Transitions API. The library runs inside other sites, so
+// the styles that turn off the browser's default cross-fade only apply during this transition.
+const LANGUAGE_MORPH_MS = 450;
+const LANGUAGE_MORPH_BLUR = '6px';
+const LANGUAGE_TRANSITION_CLASS = 'mereos-language-transition';
+
+const ensureLanguageTransitionStyle = () => {
+	if (document.getElementById('mereos-language-transition-style')) return;
+	const style = document.createElement('style');
+	style.id = 'mereos-language-transition-style';
+	style.textContent = `
+		html.${LANGUAGE_TRANSITION_CLASS}::view-transition-old(root),
+		html.${LANGUAGE_TRANSITION_CLASS}::view-transition-new(root) {
+			animation: none;
+			mix-blend-mode: normal;
+		}
+	`;
+	document.head.appendChild(style);
+};
+
+export const switchLanguageWithTransition = (applyLanguage) => {
+	const prefersReducedMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+	if (!document.startViewTransition || prefersReducedMotion) {
+		return Promise.resolve(applyLanguage());
+	}
+
+	ensureLanguageTransitionStyle();
+	const root = document.documentElement;
+	root.classList.add(LANGUAGE_TRANSITION_CLASS);
+
+	let languageApplied;
+	const transition = document.startViewTransition(async () => {
+		languageApplied = Promise.resolve(applyLanguage());
+		await languageApplied;
+		await new Promise(resolve => setTimeout(resolve, 0));
+	});
+
+	transition.ready
+		.then(() => {
+			const timing = { duration: LANGUAGE_MORPH_MS, easing: 'cubic-bezier(0.4, 0, 0.2, 1)', fill: 'both' };
+			root.animate(
+				{ filter: [`blur(${LANGUAGE_MORPH_BLUR})`, 'blur(0px)'] },
+				{ ...timing, pseudoElement: '::view-transition-new(root)' }
+			);
+			root.animate(
+				[
+					{ opacity: 1, filter: 'blur(0px)' },
+					{ opacity: 0.6, filter: `blur(${LANGUAGE_MORPH_BLUR})`, offset: 0.45 },
+					{ opacity: 0, filter: `blur(${LANGUAGE_MORPH_BLUR})` },
+				],
+				{ ...timing, pseudoElement: '::view-transition-old(root)' }
+			);
+		})
+		.catch(() => {});
+
+	transition.finished
+		.catch(() => {})
+		.finally(() => root.classList.remove(LANGUAGE_TRANSITION_CLASS));
+
+	return transition.updateCallbackDone.then(() => languageApplied);
+};
+
 export const initializeI18next = () => {
 	const schoolLanguage = localStorage.getItem('schoolTheme') !== undefined ? JSON.parse(localStorage.getItem('schoolTheme')) : {};
 	const defaultLanguage = schoolLanguage?.language || 'en';
@@ -2647,82 +2764,8 @@ export const getCPUInfo = () => {
 	});
 };
 
-const CLOUDFLARE_DOWN = 'https://speed.cloudflare.com/__down';
-
-const formatNetworkSpeed = (bitsPerSecond, extra = {}) => ({
-	speedBps: bitsPerSecond.toFixed(2),
-	speedKbps: (bitsPerSecond / 1000).toFixed(2),
-	speedMbps: (bitsPerSecond / 1_000_000).toFixed(2),
-	...extra,
-});
-
-const getSpeedPercentile = (values, percentile = 0.9) => {
-	if (!values.length) return 0;
-	const sorted = [...values].sort((a, b) => a - b);
-	const index = Math.min(sorted.length - 1, Math.ceil(sorted.length * percentile) - 1);
-	return sorted[index];
-};
-
-// Median for small batches; 90th percentile for larger sets (filters timing jitter).
-const getStableSpeed = (samples) => {
-	if (!samples.length) return 0;
-	if (samples.length <= 3) return getSpeedPercentile(samples, 0.5);
-	return getSpeedPercentile(samples, 0.9);
-};
-
-const DOWNLOAD_INITIAL_SAMPLES = 3;
-const DOWNLOAD_REFINED_SAMPLES = 3;
 const UPLOAD_PAYLOAD_SIZES_KB = [512, 2048, 8192, 10240];
 const MIN_UPLOAD_DURATION_SEC = 0.8;
-
-const warmUpDownload = async () => {
-	await fetch(`${CLOUDFLARE_DOWN}?bytes=100000&cache_bust=${Date.now()}`, { cache: 'no-store' });
-};
-
-const measureDownloadOnce = async (bytes) => {
-	const response = await fetch(`${CLOUDFLARE_DOWN}?bytes=${bytes}&cache_bust=${Date.now()}`, { cache: 'no-store' });
-	if (!response.ok) {
-		throw new Error(`Download test failed (${response.status})`);
-	}
-
-	const reader = response.body?.getReader();
-	let bytesReceived = 0;
-	let startTime = null;
-
-	if (reader) {
-		for (;;) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			if (!startTime) startTime = performance.now();
-			bytesReceived += value.byteLength;
-		}
-	} else {
-		startTime = performance.now();
-		const blob = await response.blob();
-		bytesReceived = blob.size;
-	}
-
-	const duration = startTime ? (performance.now() - startTime) / 1000 : 0;
-	if (!duration || duration <= 0 || !bytesReceived) {
-		throw new Error('Invalid download duration');
-	}
-
-	return (bytesReceived * 8) / duration;
-};
-
-const sampleDownloadSpeed = async (bytes, count) => {
-	const samples = [];
-
-	for (let i = 0; i < count; i++) {
-		try {
-			samples.push(await measureDownloadOnce(bytes));
-		} catch (error) {
-			logger.warn('[mereos] Download sample failed', error);
-		}
-	}
-
-	return getStableSpeed(samples);
-};
 
 /*
 	Purpose:
@@ -2890,54 +2933,45 @@ function getUtf8ByteLength(str) {
 	}
 }
 
+// Same approach as dashboard-candidate: time one download of a known ~1.2MB image.
+const DOWNLOAD_TEST_URL = 'https://d3ia9qn5swl78e.cloudfront.net/images/detection-side-img.svg';
+const DOWNLOAD_TEST_SIZE_BYTES = 1263722;
+const DOWNLOAD_TEST_TIMEOUT_MS = 20000;
+
 export const getNetworkDownloadSpeed = () => {
-	console.log('[mereos] Starting download speed test...');
-	logger.info('[mereos] Starting download speed test');
+	return new Promise((resolve, reject) => {
+		const download = new Image();
+		let startTime = null;
 
-	return (async () => {
-		try {
-			await warmUpDownload();
+		const timeoutId = setTimeout(() => {
+			download.onload = null;
+			download.onerror = null;
+			download.src = '';
+			reject(new Error('Download speed test timed out'));
+		}, DOWNLOAD_TEST_TIMEOUT_MS);
 
-			let bytes = 1_000_000;
-			let count = DOWNLOAD_INITIAL_SAMPLES;
-			let message = `Measured using ${count}×1MB samples after warm-up.`;
-
-			let bitsPerSecond = await sampleDownloadSpeed(bytes, count);
-			const initialMbps = bitsPerSecond / 1_000_000;
-
-			if (initialMbps > 50) {
-				bytes = 25_000_000;
-				count = DOWNLOAD_REFINED_SAMPLES;
-				message = `Measured using ${count}×25MB samples after warm-up.`;
-				bitsPerSecond = await sampleDownloadSpeed(bytes, count);
-			} else if (initialMbps > 10) {
-				bytes = 10_000_000;
-				count = DOWNLOAD_REFINED_SAMPLES;
-				message = `Measured using ${count}×10MB samples after warm-up.`;
-				bitsPerSecond = await sampleDownloadSpeed(bytes, count);
+		download.onload = () => {
+			clearTimeout(timeoutId);
+			const duration = (performance.now() - startTime) / 1000;
+			if (!duration || duration <= 0) {
+				reject(new Error('Invalid download duration'));
+				return;
 			}
+			const bitsLoaded = DOWNLOAD_TEST_SIZE_BYTES * 8;
+			const speedBps = (bitsLoaded / duration).toFixed(2);
+			const speedKbps = (speedBps / 1024).toFixed(2);
+			const speedMbps = (speedKbps / 1024).toFixed(2);
+			resolve({ speedBps, speedKbps, speedMbps });
+		};
 
-			if (!bitsPerSecond) {
-				throw new Error('No valid download samples');
-			}
+		download.onerror = () => {
+			clearTimeout(timeoutId);
+			reject(new Error('Download speed test image failed to load'));
+		};
 
-			const result = formatNetworkSpeed(bitsPerSecond, {
-				isRefined: initialMbps > 10,
-				message,
-				sampleBytes: bytes,
-				sampleCount: count,
-			});
-
-			console.log('[mereos] Download speed:', result);
-			logger.info('[mereos] Download speed', result);
-			return result;
-		} catch (err) {
-			console.error('[mereos] Download speed test failed:', err);
-			logger.error('[mereos] Download speed test failed', err);
-			sentryExceptioMessage(err, { type: 'error', message: 'Error measuring download speed' });
-			throw new Error('Error measuring download speed: ' + err.message);
-		}
-	})();
+		startTime = performance.now();
+		download.src = `${DOWNLOAD_TEST_URL}?nnn=${Date.now()}`;
+	});
 };
 
 export const checkPermissionStatus = async () => {

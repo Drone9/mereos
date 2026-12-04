@@ -50,7 +50,6 @@ async function init(token, candidateData, profileId, assessmentData, schoolTheme
 	};
 
 	try {
-		// Must run before the storage wipe below: another tab may be running a session on it.
 		if (!acquireAssessmentTabLock()) {
 			return respond(assessmentTabBlockedError);
 		}
@@ -670,8 +669,6 @@ async function stop_session(callback) {
 			code: 40016
 		});
 	} finally {
-		// Second sweep: stopping the recordings can still be creating or cloning tracks after the
-		// first release, which left the browser showing the camera/mic as in use.
 		try {
 			await releaseAllMediaStreams({ force: true });
 		} catch (releaseError) {
@@ -682,7 +679,6 @@ async function stop_session(callback) {
 			}
 		}
 		window.mereos.isStoppingSession = false;
-		// The exam is over: give the integrator's page its GPU memory back.
 		disposeAiModel();
 		if (!callbackFired) {
 			safeInvokeCallback(callback, {

@@ -1,4 +1,5 @@
 import i18next from 'i18next';
+import { cameraSkeletonHTML } from '../utils/skeleton';
 
 import { renderIdentityVerificationSteps } from '../IdentitySteps.js';
 import { showTab } from '../ExamsPrechecks';
@@ -76,6 +77,16 @@ export const IdentityVerificationScreenFour = async (tabContent) => {
 
 	let autoStopRecordingTimeout = null;
 	let stopButtonTimeout = null;
+	let recordingStartedAt = null;
+
+	// mm:ss since recording started; from the clock so re-renders don't reset it.
+	const formatRecordingElapsed = () => {
+		const elapsedMs = Math.min(Date.now() - (recordingStartedAt || Date.now()), RECORDING_MAX_DURATION_MS);
+		const totalSeconds = Math.floor(elapsedMs / 1000);
+		const minutes = String(Math.floor(totalSeconds / 60)).padStart(2, '0');
+		const seconds = String(totalSeconds % 60).padStart(2, '0');
+		return `${minutes}:${seconds}`;
+	};
 
 	const clearRecordingTimers = () => {
 		clearTimeout(autoStopRecordingTimeout);
@@ -248,6 +259,7 @@ export const IdentityVerificationScreenFour = async (tabContent) => {
 			};
 
 			mediaRecorder.start();
+			recordingStartedAt = Date.now();
 			recordingMode = 'beingRecorded';
 			stopButtonDisabled = true;
 			updateUI();
@@ -450,15 +462,18 @@ export const IdentityVerificationScreenFour = async (tabContent) => {
 				<div class="ivsf-recording-badge-container">
 					<img class="ivsf-recording-dot" src="${ASSET_URL}/white-dot.svg" alt="recording-dot">
 					${i18next.t('recording')}
+					<span class="ivsf-recording-timer" aria-live="off">${formatRecordingElapsed()}</span>
 				</div>
 				<video id="webcam-recorded-media" autoplay muted playsinline height="250"></video>
 			`);
 
 			const dot = headerImgContainer.querySelector('.ivsf-recording-dot');
+			const timer = headerImgContainer.querySelector('.ivsf-recording-timer');
 			let isRed = false;
 			window.mereos.recordingDotInterval = setInterval(() => {
 				dot.src = `${ASSET_URL}/${isRed ? 'white-dot.svg' : 'red-dot.svg'}`;
 				isRed = !isRed;
+				timer.textContent = formatRecordingElapsed();
 			}, 1000);
 
 			const webcam = headerImgContainer.querySelector('#webcam-recorded-media');
@@ -489,13 +504,7 @@ export const IdentityVerificationScreenFour = async (tabContent) => {
 
 			if (webcamLoading || !isStreamLive(stream)) {
 				headerImgContainer.insertAdjacentHTML('beforeend', `
-					<div class="camera-spinner">
-					<div class="new-spinner">
-						<div class='bounce1'></div>
-						<div class='bounce2'></div>
-						<div class='bounce3'></div>
-					</div>
-					</div>
+					${cameraSkeletonHTML()}
 				`);
 
 				btnContainer.insertAdjacentHTML('beforeend', `

@@ -1,4 +1,5 @@
 import i18next from 'i18next';
+import { cameraSkeletonHTML } from '../utils/skeleton';
 
 import { renderIdentityVerificationSteps } from '../IdentitySteps.js';
 import { showTab } from '../ExamsPrechecks';
@@ -71,8 +72,6 @@ export const IdentityVerificationScreenOne = async (tabContent) => {
 		});
 	};
 
-	// Only one camera request is honoured at a time; a newer request (or leaving the screen)
-	// discards the older one and stops its stream, so streams never leak and hold the camera.
 	const startWebcam = async () => {
 		const requestId = ++cameraRequestId;
 		try {
@@ -149,7 +148,6 @@ export const IdentityVerificationScreenOne = async (tabContent) => {
 			const img = new Image();
 			const data = new FormData();
 			try {
-				// Converted locally: fetch() of a data: URL is blocked by host pages whose CSP omits data:.
 				data.append('image', dataURLtoFile(state.imageSrc, 'screenshot.png'));
 				const resp = await userRekognitionInfo(data);
 				const predictions = resp?.data?.face?.FaceDetails;
@@ -472,13 +470,7 @@ export const IdentityVerificationScreenOne = async (tabContent) => {
 				style="width: 250px; height: 250px; opacity: 0.5; margin: auto;">`;
 		} else if (state.webcamLoading) {
 			contentHTML += `
-			<div class="camera-spinner">
-				<div class="new-spinner">
-					<div class='bounce1'></div>
-					<div class='bounce2'></div>
-					<div class='bounce3'></div>
-				</div>
-				</div>
+			${cameraSkeletonHTML()}
 			`;
 		} else {
 			contentHTML += `<img src="${ASSET_URL}/screen-centered-grid.svg" class="ivso-screen-grid">`;
@@ -553,7 +545,6 @@ export const IdentityVerificationScreenOne = async (tabContent) => {
 					isUploading: false,
 					isProcessing: false,
 					webcamError: false,
-					// renderUI() reuses the running camera, or reopens it if it was lost.
 					webcamLoading: false,
 					msg: {
 						type: 'checking',

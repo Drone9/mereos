@@ -5,8 +5,29 @@ import { showTab } from '../ExamsPrechecks';
 
 import { findLastVisitedRoute, findPreviousPrecheckStep, getDateTime, getSecureFeatures, logger, registerAcquiredMediaStream, registerEvent, sentryExceptioMessage, updatePersistData } from '../utils/functions';
 
+const MIC_OFF_ICON = `
+	<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+		<line x1="2" y1="2" x2="22" y2="22"/>
+		<path d="M18.89 13.23A7 7 0 0 0 19 12v-2"/>
+		<path d="M5 10v2a7 7 0 0 0 12 5"/>
+		<path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/>
+		<path d="M9 9v3a3 3 0 0 0 5.12 2.12"/>
+		<line x1="12" y1="19" x2="12" y2="22"/>
+	</svg>
+`;
+
+// Flat, faded bars along the bottom: a silent version of the live waveform.
+const MUTED_WAVE_BARS = Array.from({ length: 48 }, (_, index) => `<span style="height: ${[4, 7, 5, 9, 6][index % 5]}px;"></span>`).join('');
+
+// Permission listener of the latest visit, so revisiting the screen doesn't stack listeners.
+let removeMicPermissionListener = null;
+
 export const IdentityVerificationScreenThree = async (tabContent) => {
+	removeMicPermissionListener?.();
+	removeMicPermissionListener = null;
+
 	let canvasRef = null;
+	let micUnavailable = false;
 	let audioContext;
 	let analyserNode;
 	let disabledBtn = false;
@@ -22,6 +43,15 @@ export const IdentityVerificationScreenThree = async (tabContent) => {
 	const schoolTheme = JSON.parse(localStorage.getItem('schoolTheme'));
 
 	let animationFrameId = null;
+
+	// Swaps the waveform for a placeholder while the microphone can't be used.
+	const setMicUnavailable = (unavailable) => {
+		micUnavailable = unavailable;
+		const canvas = tabContent.querySelector('#audio-wavesform-canvas');
+		const placeholder = tabContent.querySelector('.ivst-mic-placeholder');
+		if (canvas) canvas.style.display = unavailable ? 'none' : '';
+		if (placeholder) placeholder.style.display = unavailable ? 'flex' : 'none';
+	};
 
 	const initializeAudioContext = async () => {
 		try {
@@ -43,6 +73,7 @@ export const IdentityVerificationScreenThree = async (tabContent) => {
 				analyserNode.fftSize = 2048;
 				const mediaStreamSource = audioContext.createMediaStreamSource(window.mereos.audioStream);
 				mediaStreamSource.connect(analyserNode);
+				setMicUnavailable(false);
 				return true;
 			} else {
 				throw audioPermission.state;
@@ -50,6 +81,7 @@ export const IdentityVerificationScreenThree = async (tabContent) => {
 		} catch (error) {
 			sentryExceptioMessage(error,{type:'error',message:'No mircophone detected'});
 			logger.error('no_mircophone_detected:', error);
+			setMicUnavailable(true);
 			return false;
 		}
 	};
@@ -232,6 +264,11 @@ export const IdentityVerificationScreenThree = async (tabContent) => {
 			audioText.textContent = i18next.t('no_point_in_running_leave_in_time');
 		}
 
+		const placeholderTitle = wrapper.querySelector('.ivst-mic-placeholder-title');
+		if (placeholderTitle) placeholderTitle.textContent = i18next.t('microphone_permission_denied');
+		const placeholderText = wrapper.querySelector('.ivst-mic-placeholder-text');
+		if (placeholderText) placeholderText.textContent = i18next.t('enable_microphone_permissions');
+
 		const messageElement = wrapper.querySelector('.audio-test-msg');
 		if (messageElement) {
 			messageElement.textContent = i18next.t(msg.text);
@@ -331,6 +368,12 @@ export const IdentityVerificationScreenThree = async (tabContent) => {
 					<div class="ivst-steps-container"></div>
 					<div class="ivst-audio-text" style="text-align: center;">${i18next.t('no_point_in_running_leave_in_time')}</div>
 					<canvas id="audio-wavesform-canvas" width="800" height="200"></canvas>
+					<div class="ivst-mic-placeholder" role="status" style="display: none;">
+						<div class="ivst-mic-placeholder-wave" aria-hidden="true">${MUTED_WAVE_BARS}</div>
+						<div class="ivst-mic-placeholder-badge">${MIC_OFF_ICON}</div>
+						<div class="ivst-mic-placeholder-title">${i18next.t('microphone_permission_denied')}</div>
+						<div class="ivst-mic-placeholder-text">${i18next.t('enable_microphone_permissions')}</div>
+					</div>
 					<div class="audio-test-msg" id="audio-test-msg">${i18next.t(msg.text)}</div>
 					<div class="ivst-btn-container"></div>
 				</div>
@@ -349,11 +392,57 @@ export const IdentityVerificationScreenThree = async (tabContent) => {
 
 		updateUIText();
 		updateButtons();
+		setMicUnavailable(micUnavailable);
 
 		drawAudioSpikes();
 	};
 
 	updateUI();
+
+	// React when the candidate blocks or re-allows the microphone while this screen is open.
+	try {
+		const micPermission = await navigator.permissions.query({ name: 'microphone' });
+		const handlePermissionChange = () => {
+			if (!tabContent.classList.contains('active')) return;
+
+			if (micPermission.state === 'granted') {
+				// Clear the failure left by an attempt made while the microphone was blocked.
+				if (!isRecordingActive) {
+					msg.type = '';
+					msg.text = 'be_loud_clear';
+					disabledBtn = false;
+					updateUIText();
+					updateButtons();
+				}
+				drawAudioSpikes();
+				return;
+			}
+
+			if (recordingTimer) {
+				clearInterval(recordingTimer);
+				recordingTimer = null;
+			}
+			if (animationFrameId) {
+				cancelAnimationFrame(animationFrameId);
+				animationFrameId = null;
+			}
+			window.mereos.audioStream?.getTracks().forEach(track => track.stop());
+			window.mereos.audioStream = null;
+			analyserNode = null;
+			isRecordingActive = false;
+			disabledBtn = false;
+			msg.type = '';
+			msg.text = 'be_loud_clear';
+			setMicUnavailable(true);
+			updateUIText();
+			updateButtons();
+		};
+		micPermission.addEventListener('change', handlePermissionChange);
+		removeMicPermissionListener = () => micPermission.removeEventListener('change', handlePermissionChange);
+	} catch (permissionError) {
+		// Some browsers can't query the microphone permission; the placeholder then only
+		// updates when the microphone is next requested.
+	}
 
 	i18next.on('languageChanged', () => {
 		updateUIText();
@@ -361,6 +450,9 @@ export const IdentityVerificationScreenThree = async (tabContent) => {
 	});
 
 	const cleanup = () => {
+		removeMicPermissionListener?.();
+		removeMicPermissionListener = null;
+
 		if (recordingTimer) {
 			clearInterval(recordingTimer);
 			recordingTimer = null;

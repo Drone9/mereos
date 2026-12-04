@@ -2700,6 +2700,11 @@ export const IdentityVerificationScreenFourCss = `.screen-four-container {
 	text-transform: lowercase;
 }
 
+.ivsf-recording-timer {
+	margin-left: 6px;
+	font-variant-numeric: tabular-nums;
+}
+
 .ivsf-recording-dot {
 	font-size: 20px;
 	margin-right: 5px;
@@ -3404,36 +3409,63 @@ body{
 
 .user-videos-remote .user-video-header{
   display: flex;
-  justify-content: space-between;
   align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 22px;
+  margin-bottom: 8px;
 }
 .user-videos-remote .user-video-header .recording-heading{
-  max-width: calc(100% - 70px);
-  font-size: 13px;
-  margin-bottom: 9px;
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   color: var(--text-color);
-  font-style:var(--font-style);
+  font-style: var(--font-style);
 }
 
+/* "REC" pill: sizes to its text so longer translations aren't cut off */
 .recording-badge-container-header {
-    position: absolute;
-    right: 10px;
-    width: 61px;
-    white-space: nowrap;
-    background-color: #e95e5e;
-    border-radius: 5px;
-    color: #fff;
-    display: flex;
-    align-items: center;
-    font-size: 10px;
-    column-gap: 4px;
-    padding: 5px 5px;
-    text-transform: lowercase;
-    text-overflow: ellipsis;
-    overflow: hidden;
+  flex: 0 1 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 65%;
+  height: 20px;
+  padding: 0 8px;
+  box-sizing: border-box;
+  border-radius: 999px;
+  background-color: #e5484d;
+  color: #fff;
+  box-shadow: 0 1px 2px rgb(0 0 0 / 15%);
+  white-space: nowrap;
+  overflow: hidden;
+}
+.recording-badge-container-header::before {
+  content: '';
+  flex-shrink: 0;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #fff;
+  animation: recording-badge-pulse 1.6s ease-in-out infinite;
+}
+.recording-badge-container-header .ivsf-recording-dot {
+  display: none;
+}
+@keyframes recording-badge-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.35; transform: scale(0.8); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .recording-badge-container-header::before {
+    animation: none;
+  }
 }
 
 .permission-modal-overlay {
@@ -3637,11 +3669,19 @@ body{
 }
 .recording-badge-container-header .recording-text{
   margin: 0;
+  min-width: 0;
   font-size: 10px;
-  width: 100%;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
   text-overflow: ellipsis;
   white-space: nowrap;
   overflow: hidden;
+}
+
+.user-videos-remote #user-video-element {
+  border-radius: 8px;
 }
 
 .user-videos-remote .btn-container{
@@ -3786,7 +3826,11 @@ body{
 }
 
 .recording-badge-container-header--paused {
-  background-color: #4a90d9;
+  background-color: #64748b;
+}
+.recording-badge-container-header--paused::before {
+  animation: none;
+  opacity: 0.8;
 }
 
 .pause-modal-overlay {

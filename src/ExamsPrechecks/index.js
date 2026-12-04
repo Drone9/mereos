@@ -353,7 +353,6 @@ const navigate = (newTabId) => {
 	showTab(newTabId);
 };
 
-// The header is rebuilt on every tab change; keep a single outside-click listener on document.
 let closeLanguageDropdownOnOutsideClick = null;
 
 const renderLanguageOptions = (selectedLanguage) => languages.map((lang, index) => {
@@ -529,8 +528,6 @@ const createLanguageDropdown = (currentStep) => {
 		}
 	});
 
-	// The shadow root is 'closed', so a document listener can't see which shadow node was
-	// clicked (composedPath() hides them). Instead, mark clicks that pass through the menu.
 	const clicksInsideMenu = new WeakSet();
 	menu.addEventListener('click', (e) => {
 		clicksInsideMenu.add(e);
@@ -714,9 +711,6 @@ function closeModal() {
 	}
 	const { modal } = window.mereos.dom;
 	window.mereos.precheckCompleted = true;
-	// During a running session this modal only closes after a screen reshare. Screen Five
-	// reports that as 'screen_shared_again'; sending 'precheck_completed' again would make
-	// integrators call start_session a second time for a session that is already running.
 	if (typeof window?.mereos?.globalCallback === 'function' && !window.mereos.sessionActive) {
 		window.mereos.globalCallback({ type:'success',message: 'precheck_completed',code:50001 });
 	}
@@ -980,7 +974,6 @@ function checkToken() {
 			closeModalOnce();
 		}
 	} catch (error) {
-		// Runs on a timer: never let one failure throw every 2s (and flood Sentry).
 		console.error('Error in checkToken', error);
 	}
 }
@@ -999,10 +992,6 @@ const handleTokenStorageChange = (event) => {
 	}
 };
 
-// This module starts timers/listeners on import, and they live on window. When the module is
-// evaluated again (dev hot reload, or the library loaded twice), remove the previous instance's
-// ones first. Otherwise the old interval keeps calling into a stale, half-initialised module and
-// throws "Cannot access 'convertDataIntoParse' before initialization" every 2 seconds.
 const startTokenCheck = () => {
 	window.mereos = window.mereos || {};
 

@@ -2,13 +2,14 @@ import i18next from 'i18next';
 import { detectIncognito } from 'detectincognitojs';
 
 import { 
+	getExtensionsList,
 	getSecureFeatures, 
 	logger, 
 	registerEvent, 
 	sentryExceptioMessage, 
 	updatePersistData 
 } from '../utils/functions';
-import { ASSET_URL, EXTENSIONS_LIST } from '../utils/constant';
+import { ASSET_URL } from '../utils/constant';
 import { showTab } from '../ExamsPrechecks';
 
 const extensionGreen = `${ASSET_URL}/extension-green.svg`;
@@ -326,14 +327,37 @@ const updateRefreshButtonVisibility = () => {
 // timeout made detection flaky (sometimes detected, sometimes not).
 const EXTENSION_PROBE_TIMEOUT_MS = 1500;
 
-const detectExtension = async (extension) => {
+// Sentry (breadcrumbs, tracing, replay) and monitoring scripts on the host page wrap
+// window.fetch, and running ~5000 probes through those wrappers froze the page for about a
+// second. A blank iframe's fetch is the browser's own and makes the same requests.
+const createProbeFetch = () => {
+	const fallback = { probeFetch: window.fetch.bind(window), release: () => {} };
+	try {
+		const frame = document.createElement('iframe');
+		frame.style.display = 'none';
+		frame.setAttribute('aria-hidden', 'true');
+		frame.tabIndex = -1;
+		document.body.appendChild(frame);
+
+		const frameFetch = frame.contentWindow?.fetch;
+		if (typeof frameFetch !== 'function') {
+			frame.remove();
+			return fallback;
+		}
+		return { probeFetch: frameFetch.bind(frame.contentWindow), release: () => frame.remove() };
+	} catch {
+		return fallback;
+	}
+};
+
+const detectExtension = async (extension, probeFetch = window.fetch.bind(window)) => {
 	const controller = new AbortController();
 	const timeoutId = setTimeout(() => controller.abort(), EXTENSION_PROBE_TIMEOUT_MS);
-	
+
 	try {
 		const url = `chrome-extension://${extension.id}/${extension.file}`;
 
-		const response = await fetch(url, {
+		const response = await probeFetch(url, {
 			method: 'HEAD',
 			signal: controller.signal,
 			cache: 'no-store' 
@@ -389,13 +413,13 @@ const displayErrorMessage = () => {
 
 const detectExtensionsBatch = async (extensions, batchSize = 50) => {
 	const detected = [];
-	const controllers = [];
-	
+	const { probeFetch, release } = createProbeFetch();
+
 	try {
 		for (let i = 0; i < extensions.length; i += batchSize) {
 			const batch = extensions.slice(i, i + batchSize);
 			const results = await Promise.allSettled(
-				batch.map(ext => detectExtension(ext))
+				batch.map(ext => detectExtension(ext, probeFetch))
 			);
 			
 			const batchDetected = results
@@ -409,24 +433,25 @@ const detectExtensionsBatch = async (extensions, batchSize = 50) => {
 			await new Promise(resolve => setTimeout(resolve, 0));
 		}
 	} finally {
-		controllers.forEach(ctrl => {
-			try {
-				ctrl.abort();
-			} catch (e) {
-			}
-		});
+		// Only after every probe has settled: removing the frame cancels its in-flight requests.
+		release();
 	}
-	
+
 	return detected;
 };
 
 const checkExtensions = async () => {
 	try {
-		const extensionArray = Object.entries(EXTENSIONS_LIST || {}).map(([id, data]) => ({
-			id,
-			name: data.name,
-			file: data.file
-		}));
+		const extensionsList = await getExtensionsList();
+		// The S3 list is edited outside this codebase, so skip entries without the expected
+		// { name, file } shape instead of failing the check for everyone.
+		const extensionArray = Object.entries(extensionsList || {})
+			.filter(([, data]) => data && typeof data.name === 'string' && typeof data.file === 'string')
+			.map(([id, data]) => ({
+				id,
+				name: data.name,
+				file: data.file
+			}));
 
 		const detected = await detectExtensionsBatch(extensionArray, 50);
 

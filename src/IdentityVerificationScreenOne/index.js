@@ -72,8 +72,6 @@ export const IdentityVerificationScreenOne = async (tabContent) => {
 		});
 	};
 
-	// Only one camera request is honoured at a time; a newer request (or leaving the screen)
-	// discards the older one and stops its stream, so streams never leak and hold the camera.
 	const startWebcam = async () => {
 		const requestId = ++cameraRequestId;
 		try {
@@ -150,7 +148,6 @@ export const IdentityVerificationScreenOne = async (tabContent) => {
 			const img = new Image();
 			const data = new FormData();
 			try {
-				// Converted locally: fetch() of a data: URL is blocked by host pages whose CSP omits data:.
 				data.append('image', dataURLtoFile(state.imageSrc, 'screenshot.png'));
 				const resp = await userRekognitionInfo(data);
 				const predictions = resp?.data?.face?.FaceDetails;
@@ -548,7 +545,6 @@ export const IdentityVerificationScreenOne = async (tabContent) => {
 					isUploading: false,
 					isProcessing: false,
 					webcamError: false,
-					// renderUI() reuses the running camera, or reopens it if it was lost.
 					webcamLoading: false,
 					msg: {
 						type: 'checking',

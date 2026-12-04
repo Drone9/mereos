@@ -94,7 +94,9 @@ export const renderIdentityVerificationSteps = (identitySteps, currentStep) => {
 };
 
 const updateTranslations = () => {
-	document.querySelectorAll('[data-i18n-key]').forEach(element => {
+	// The steps render inside the closed shadow root, which document.querySelectorAll can't see.
+	const root = window.mereos?.shadowRoot || document;
+	root.querySelectorAll('[data-i18n-key]').forEach(element => {
 		const key = element.getAttribute('data-i18n-key');
 		element.textContent = t(key);
 	});

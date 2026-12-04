@@ -4,7 +4,9 @@ import {
 	preChecksSteps,
 	SYSTEM_REQUIREMENT_STEP,
 	systemDiagnosticSteps,
-	BASE_URL
+	BASE_URL,
+	EXTENSIONS_LIST_URL,
+	MEREOS_STORAGE_KEYS
 } from './constant';
 import { addSectionSession, editSectionSession } from '../services/sessions.service';
 import { getRecordingSid } from '../services/twilio.services';
@@ -68,9 +70,8 @@ export const forceClosure = async () => {
 				const isOnline = navigator.onLine;
 				const updatedSession = convertDataIntoParse('session');
 
-				document.removeEventListener('visibilitychange', () => { });
-				document.removeEventListener('beforeunload', () => { });
-				window.removeEventListener('beforeunload', () => { });
+				window.removeEventListener('beforeunload', detectPageRefreshCallback);
+				removeUnfocusListener();
 
 				if (!isOnline) {
 					if (window.mereos.socket && window.mereos.socket.readyState === WebSocket.OPEN) {
@@ -144,7 +145,8 @@ export const resetSessionData = () => {
 		window.mereos.aiProcessingInterval = null;
 	}
 
-	localStorage.clear();
+	// Only our own keys: clear() also wiped the host site's storage.
+	MEREOS_STORAGE_KEYS.forEach((key) => localStorage.removeItem(key));
 
 	window.mereos.forceClosureTriggered = false;
 
@@ -1310,6 +1312,49 @@ export const ensureMereosGlobal = () => {
 		window.mereos = {};
 	}
 	return window.mereos;
+};
+
+const EXTENSIONS_LIST_TIMEOUT_MS = 8000;
+const EXTENSIONS_LIST_MAX_RETRIES = 2;
+const EXTENSIONS_LIST_RETRY_DELAY_MS = 500;
+let extensionsListCache = null;
+let extensionsListPromise = null;
+
+const fetchExtensionsList = async (attempt = 0) => {
+	const controller = new AbortController();
+	const timeoutId = setTimeout(() => controller.abort(), EXTENSIONS_LIST_TIMEOUT_MS);
+	try {
+		const response = await fetch(EXTENSIONS_LIST_URL, { cache: 'no-cache', signal: controller.signal });
+		if (!response.ok) {
+			throw new Error(`Failed to fetch extensions list: ${response.status}`);
+		}
+		return await response.json();
+	} catch (error) {
+		if (attempt < EXTENSIONS_LIST_MAX_RETRIES) {
+			await new Promise(resolve => setTimeout(resolve, EXTENSIONS_LIST_RETRY_DELAY_MS * (attempt + 1)));
+			return fetchExtensionsList(attempt + 1);
+		}
+		throw error;
+	} finally {
+		clearTimeout(timeoutId);
+	}
+};
+
+export const getExtensionsList = async () => {
+	if (extensionsListCache) return extensionsListCache;
+
+	if (!extensionsListPromise) {
+		extensionsListPromise = fetchExtensionsList()
+			.then((data) => {
+				extensionsListCache = data;
+				return data;
+			})
+			.catch((error) => {
+				extensionsListPromise = null;
+				throw error;
+			});
+	}
+	return extensionsListPromise;
 };
 
 export const authenticatedRequest = async (apiCall, params = null) => {

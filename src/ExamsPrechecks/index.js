@@ -1,7 +1,7 @@
 import i18next from 'i18next';
-import { addSectionSessionRecord, cleanupZendeskWidget, convertDataIntoParse, getAuthenticationToken, getSecureFeatures, getVideoIdForStep, handlePreChecksRedirection, initializeI18next, loadNotyfCss, loadZendeskWidget, logger, normalizeLanguage, registerEvent, resetSessionAttemptFlags, sentryExceptioMessage, setChatOpenState, showToast, updatePersistData, updateThemeColor } from '../utils/functions';
+import { addSectionSessionRecord, cleanupZendeskWidget, convertDataIntoParse, getAuthenticationToken, getPrecheckCompletionFailure, getSecureFeatures, getVideoIdForStep, handlePreChecksRedirection, initializeI18next, loadNotyfCss, loadZendeskWidget, logger, normalizeLanguage, registerEvent, resetSessionAttemptFlags, sentryExceptioMessage, setChatOpenState, showToast, switchLanguageWithTransition, updatePersistData, updateThemeColor } from '../utils/functions';
 import { browserSecurityCss, examPreprationCss,identityCardCss,identityStepsCss,IdentityVerificationScreenFiveCss,IdentityVerificationScreenFourCss,IdentityVerificationScreenOneCss,IdentityVerificationScreenThreeCss,IdentityVerificationScreenTwoCss,  MobileProctoringCss,  modalCss, preValidationCss, spinner, startRecordingCSS, systemDiagnosticCss, systemRequirementCss } from '../utils/styles';
-import { ASSET_URL, SYSTEM_REQUIREMENT_STEP, examPreparationSteps, languages, systemDiagnosticSteps, preChecksSteps, BROWSER_SECURTIY_STEP } from '../utils/constant';
+import { ASSET_URL, SYSTEM_REQUIREMENT_STEP, examPreparationSteps, languages, systemDiagnosticSteps, preChecksSteps, BROWSER_SECURTIY_STEP, prechecksIncompleteError, tokenExpiredError } from '../utils/constant';
 import { IdentityCardRequirement } from '../IdentityCardRequirement';
 import { SystemDiagnostics } from '../SystemDiagnostic';
 import { IdentityVerificationScreenOne } from '../IdentityVerificationScreenOne';
@@ -13,12 +13,14 @@ import { IdentityVerificationScreenFour } from '../IdentityVerificationScreenFou
 import { PrevalidationInstructions } from '../PrevalidationInstructions';
 import { ExamPreparation } from '../ExamPreparation';
 import Talk from 'talkjs';
+import { removeScreenSkeleton, showScreenSkeleton, skeletonCss } from '../utils/skeleton';
 import { changeCandidateAssessmentStatus } from '../services/candidate-assessment.services';
 import { SystemRequirement } from '../SystemRequirement';
 import interact from 'interactjs';
 import { BrowserSecurity } from '../BrowserSecurity';
 
 export const destroyPrechecksUi = () => {
+	stopTokenCheck();
 	const library = document.getElementById('mereos-library');
 	if (library) {
 		library.remove();
@@ -58,6 +60,7 @@ export const initShadowDOM = () => {
 		const mainStylying = document.createElement('style');
 		mainStylying.textContent = `
 			${spinner}
+			${skeletonCss}
 			${examPreprationCss} 
 			${modalCss} 
 			${systemDiagnosticCss} 
@@ -351,7 +354,6 @@ const navigate = (newTabId) => {
 	showTab(newTabId);
 };
 
-// The header is rebuilt on every tab change; keep a single outside-click listener on document.
 let closeLanguageDropdownOnOutsideClick = null;
 
 const renderLanguageOptions = (selectedLanguage) => languages.map((lang, index) => {
@@ -433,11 +435,7 @@ const createLanguageDropdown = (currentStep) => {
           <div class="help-dropdown-content">
             <h3>${i18next.t('need_help')}</h3>
             <div class="video-wrapper" style="position: relative;">
-              <div class="new-spinner video-spinner" style="display: flex;">
-                <div class='bounce1'></div>
-                <div class='bounce2'></div>
-                <div class='bounce3'></div>
-              </div>
+              <span class="skeleton-bone video-spinner help-video-skeleton" aria-hidden="true" style="display: flex;"></span>
               <video
                 class="help-video"
                 src="${VIDEO_URL || ''}"
@@ -471,7 +469,9 @@ const createLanguageDropdown = (currentStep) => {
 	const selectLanguage = (selectedLang) => {
 		setLanguageDropdownOpen(false);
 
-		i18next.changeLanguage(selectedLang.keyword)
+		if (i18next.language === selectedLang.keyword) return;
+
+		switchLanguageWithTransition(() => i18next.changeLanguage(selectedLang.keyword)
 			.then(() => {
 				const languageName = i18next.t(selectedLang.value);
 				flagImg.src = selectedLang.src;
@@ -488,7 +488,7 @@ const createLanguageDropdown = (currentStep) => {
 				if (helpDropdownTitle) {
 					helpDropdownTitle.textContent = i18next.t('need_help');
 				}
-			})
+			}))
 			.catch(err => logger.error(err));
 
 		if (typeof window?.mereos?.globalCallback === 'function') {
@@ -529,8 +529,6 @@ const createLanguageDropdown = (currentStep) => {
 		}
 	});
 
-	// The shadow root is 'closed', so a document listener can't see which shadow node was
-	// clicked (composedPath() hides them). Instead, mark clicks that pass through the menu.
 	const clicksInsideMenu = new WeakSet();
 	menu.addEventListener('click', (e) => {
 		clicksInsideMenu.add(e);
@@ -689,6 +687,7 @@ const openModal = async (callback) => {
 	}
 	
 	document.body.classList.add('modal-active');
+	startTokenCheck();
 
 	const existingHeader = document.querySelector('.header');
 	if (existingHeader) {
@@ -708,25 +707,87 @@ const openModal = async (callback) => {
 	}
 };
 
+// How many times in a row closeModal() sent the candidate back to an unfinished step. A screen
+// that keeps finishing without setting its flag must end in an error, not an endless loop.
+let precheckReturnAttempts = 0;
+const MAX_PRECHECK_RETURN_ATTEMPTS = 3;
+
+const hideModal = () => {
+	const modal = window.mereos.dom?.modal;
+	if (modal) {
+		modal.style.display = 'none';
+	}
+	if (!getAuthenticationToken()) {
+		cleanupZendeskWidget();
+	}
+};
+
+const reportPrecheckFailure = (failure) => {
+	// firstIncompleteTab is internal routing info, not part of the integrator payload.
+	// eslint-disable-next-line no-unused-vars
+	const { firstIncompleteTab, ...payload } = failure;
+	sentryExceptioMessage(new Error(payload.message), {
+		type: 'error',
+		message: `Pre-checks not completed: ${payload.message}`,
+		details: payload.details,
+	});
+	if (typeof window.mereos?.globalCallback === 'function') {
+		window.mereos.globalCallback(payload);
+	}
+};
+
+// Pre-checks can't finish: never report success. Unfinished screens send the candidate back to
+// the first one; a missing token or secure profile (or a screen that keeps failing) is fatal,
+// so the window closes and the integrator gets an explicit error instead of 50001.
+const failPrechecks = (failure) => {
+	window.mereos.precheckCompleted = false;
+
+	const canReturnToStep = failure.code === prechecksIncompleteError.code
+		&& failure.firstIncompleteTab
+		&& precheckReturnAttempts < MAX_PRECHECK_RETURN_ATTEMPTS;
+
+	if (canReturnToStep) {
+		precheckReturnAttempts += 1;
+		logger.warn('Pre-checks not completed; returning to', failure.firstIncompleteTab, failure.details);
+		showToast('error', 'please_complete_your_prechecks');
+		showTab(failure.firstIncompleteTab);
+		return;
+	}
+
+	precheckReturnAttempts = 0;
+	showToast('error', failure.message);
+	reportPrecheckFailure(failure);
+	destroyPrechecksUi();
+};
+
 function closeModal() {
 	if(!window.mereos.dom){
 		return;
 	}
-	const { modal } = window.mereos.dom;
-	window.mereos.precheckCompleted = true;
-	// During a running session this modal only closes after a screen reshare. Screen Five
-	// reports that as 'screen_shared_again'; sending 'precheck_completed' again would make
-	// integrators call start_session a second time for a session that is already running.
-	if (typeof window?.mereos?.globalCallback === 'function' && !window.mereos.sessionActive) {
-		window.mereos.globalCallback({ type:'success',message: 'precheck_completed',code:50001 });
-	}
-	if(modal){
-		modal.style.display = 'none';
+
+	// Mid-session the window is only reopened to reconnect a device or reshare the screen;
+	// there is no pre-check result to report.
+	if (window.mereos.sessionActive) {
+		window.mereos.precheckCompleted = true;
+		hideModal();
+		return;
 	}
 
-	if(!getAuthenticationToken()){
-		cleanupZendeskWidget();
+	// Success has to be proven, not assumed: this is also reached when showTab skips screens
+	// because the secure profile is missing, so check the token, profile and step flags.
+	const failure = getPrecheckCompletionFailure();
+	if (failure) {
+		failPrechecks(failure);
+		return;
 	}
+
+	precheckReturnAttempts = 0;
+	stopTokenCheck();
+	window.mereos.precheckCompleted = true;
+	if (typeof window?.mereos?.globalCallback === 'function') {
+		window.mereos.globalCallback({ type:'success',message: 'precheck_completed',code:50001 });
+	}
+	hideModal();
 }
 
 const showTab = async (tabId, callback) => {
@@ -794,6 +855,10 @@ const showTab = async (tabId, callback) => {
 				content.classList.add('active');
 			}
 		});
+
+		if (isFeatureAllowed) {
+			showScreenSkeleton(window.mereos.shadowRoot.getElementById(tabId), tabId, i18next.t('loading'));
+		}
 
 		if (tabId === 'ExamPreparation') {
 			if (!isFeatureAllowed) {
@@ -872,6 +937,7 @@ const showTab = async (tabId, callback) => {
 			return;
 		}
 	} catch (e) {
+		removeScreenSkeleton(window.mereos.shadowRoot?.getElementById(tabId));
 		sentryExceptioMessage(e,{
 			type: 'error', 
 			message: 'Error in Show Tab', 
@@ -948,8 +1014,6 @@ export const startSession = async () => {
 	}
 };
 
-let isModalClosed = false;
-
 const TOKEN_CHECK_INTERVAL_MS = 2000;
 
 const clearTokenCheckInterval = () => {
@@ -964,40 +1028,45 @@ const clearTokenCheckInterval = () => {
 	}
 };
 
+// Watches the token only while the pre-checks window is open. Losing it (401, failed init,
+// another tab) used to close the window through closeModal() and report 50001; it is now
+// reported as an expired token and the window closes without success.
 function checkToken() {
 	try {
+		if (!window.mereos?.dom || window.mereos.sessionActive) return;
+
 		const session = convertDataIntoParse('session');
 		const sessionStatus = session?.sessionStatus?.toLowerCase();
 
-		if (!getAuthenticationToken() && !isModalClosed &&
+		if (!getAuthenticationToken() &&
 			sessionStatus !== 'completed' &&
 			sessionStatus !== 'terminated') {
-			closeModalOnce();
+			stopTokenCheck();
+			failPrechecks(tokenExpiredError);
 		}
 	} catch (error) {
-		// Runs on a timer: never let one failure throw every 2s (and flood Sentry).
 		console.error('Error in checkToken', error);
 	}
 }
 
-function closeModalOnce() {
-	if (isModalClosed) return;
-
-	isModalClosed = true;
-	clearTokenCheckInterval();
-	closeModal();
-}
-
 const handleTokenStorageChange = (event) => {
-	if (event.key === 'mereosToken' && event.newValue === null && !isModalClosed) {
-		closeModalOnce();
+	if (event.key === 'mereosToken' && event.newValue === null) {
+		checkToken();
 	}
 };
 
-// This module starts timers/listeners on import, and they live on window. When the module is
-// evaluated again (dev hot reload, or the library loaded twice), remove the previous instance's
-// ones first. Otherwise the old interval keeps calling into a stale, half-initialised module and
-// throws "Cannot access 'convertDataIntoParse' before initialization" every 2 seconds.
+function stopTokenCheck() {
+	clearTokenCheckInterval();
+	if (window.mereos?.tokenStorageListener) {
+		window.removeEventListener('storage', window.mereos.tokenStorageListener);
+		window.mereos.tokenStorageListener = null;
+	}
+	if (window.mereos?.tokenCheckLoadListener) {
+		window.removeEventListener('load', window.mereos.tokenCheckLoadListener);
+		window.mereos.tokenCheckLoadListener = null;
+	}
+}
+
 const startTokenCheck = () => {
 	window.mereos = window.mereos || {};
 
@@ -1018,7 +1087,5 @@ const startTokenCheck = () => {
 	window.mereos.checkTokenIntervalId = setInterval(checkToken, TOKEN_CHECK_INTERVAL_MS);
 	window.mereos.checkTokenInterval = window.mereos.checkTokenIntervalId;
 };
-
-startTokenCheck();
 
 export { openModal, closeModal, showTab };

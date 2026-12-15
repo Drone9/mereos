@@ -7,12 +7,12 @@
  * LICENSE file in the root directory of this source tree.
 */
 window.mereos = window.mereos || {};
-import { addSectionSessionRecord, convertDataIntoParse, detectBrowser, detectBrowserActions, findConfigs, getSecureFeatures, getTimeInSeconds, handleBackendError, hideZendeskWidget, isMobileDevice, registerEvent, releaseAllMediaStreams, resetSessionAttemptFlags, sentryExceptioMessage, showToast, updatePersistData } from './src/utils/functions';
+import { addSectionSessionRecord, convertDataIntoParse, detectBrowser, detectBrowserActions, findConfigs, getIncompletePrecheckSteps, getSecureFeatures, isSecureProfileLoaded, getTimeInSeconds, handleBackendError, hideZendeskWidget, isMobileDevice, registerEvent, releaseAllMediaStreams, resetSessionAttemptFlags, sentryExceptioMessage, showToast, updatePersistData } from './src/utils/functions';
 import { destroyPrechecksUi, initShadowDOM, openModal, startSession } from './src/ExamsPrechecks';
 import { getRoomToken } from './src/services/twilio.services';
 import { createCandidate } from './src/services/candidate.services';
 import { startRecording, stopAllRecordings, cleanupSessionMediaMonitoring } from './src/StartRecording';
-import { browserMinVersions, initialSessionData, MEREOS_STORAGE_KEYS, preChecksSteps, tokenExpiredError } from './src/utils/constant';
+import { browserMinVersions, initialSessionData, MEREOS_STORAGE_KEYS, prechecksIncompleteError, preChecksSteps, secureProfileMissingError, tokenExpiredError } from './src/utils/constant';
 import { createCandidateAssessment } from './src/services/assessment.services';
 import { v4 } from 'uuid';
 import { customCandidateAssessmentStatus } from './src/services/candidate-assessment.services';
@@ -50,7 +50,6 @@ async function init(token, candidateData, profileId, assessmentData, schoolTheme
 	};
 
 	try {
-		// Must run before the storage wipe below: another tab may be running a session on it.
 		if (!acquireAssessmentTabLock()) {
 			return respond(assessmentTabBlockedError);
 		}
@@ -190,6 +189,18 @@ async function init(token, candidateData, profileId, assessmentData, schoolTheme
 			localStorage.setItem('secureFeatures', JSON.stringify(candidateAssessmentResp?.data?.profile));
 		}
 
+		// Without a profile nothing can be checked or recorded, so init must not report success
+		// (start_prechecks would otherwise skip every screen).
+		if (!isSecureProfileLoaded()) {
+			localStorage.removeItem('secureFeatures');
+			sentryExceptioMessage(new Error('secure_profile_missing'), {
+				type: 'error',
+				message: 'Secure profile missing after init',
+				code: secureProfileMissingError.code,
+			});
+			return respond(secureProfileMissingError);
+		}
+
 		respond({
 			type: 'success',
 			message: 'init_function_complete',
@@ -251,6 +262,11 @@ async function start_prechecks(callback, setting) {
 		if (expiresAt && Date.now() > expiresAt) {
 			localStorage.removeItem('mereosToken');
 			return safeInvokeCallback(callback, tokenExpiredError);
+		}
+
+		// e.g. called before init() finished: every screen would be skipped as "not required".
+		if (!isSecureProfileLoaded()) {
+			return safeInvokeCallback(callback, secureProfileMissingError);
 		}
 
 		if (!setting) {
@@ -384,6 +400,23 @@ async function start_session(callback) {
 			localStorage.removeItem('mereosToken');
 			return invokeCallback(tokenExpiredError);
 		}
+		// Without a profile the code below skipped recording and still reported success (50000).
+		if (!isSecureProfileLoaded()) {
+			return invokeCallback(secureProfileMissingError);
+		}
+
+		// Independent of the precheck_completed callback: every pre-check the profile requires
+		// must have been completed in this browser before a session can start.
+		const incompletePrechecks = getIncompletePrecheckSteps();
+		if (incompletePrechecks.length > 0) {
+			window.mereos.precheckCompleted = false;
+			invokeCallback({
+				...prechecksIncompleteError,
+				details: { missingSteps: incompletePrechecks.map(({ flag }) => flag) },
+			});
+			return;
+		}
+
 		const hasRecordScreen = findConfigs(['record_screen'], secureFeatures?.entities).length > 0;
 		const hasMobileProctoring = findConfigs(['mobile_proctoring'], secureFeatures?.entities).length > 0;
 		const screenShareStream = !window.mereos?.newStream;
@@ -670,8 +703,6 @@ async function stop_session(callback) {
 			code: 40016
 		});
 	} finally {
-		// Second sweep: stopping the recordings can still be creating or cloning tracks after the
-		// first release, which left the browser showing the camera/mic as in use.
 		try {
 			await releaseAllMediaStreams({ force: true });
 		} catch (releaseError) {
@@ -682,7 +713,6 @@ async function stop_session(callback) {
 			}
 		}
 		window.mereos.isStoppingSession = false;
-		// The exam is over: give the integrator's page its GPU memory back.
 		disposeAiModel();
 		if (!callbackFired) {
 			safeInvokeCallback(callback, {

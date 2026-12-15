@@ -6,14 +6,17 @@ import {
 	systemDiagnosticSteps,
 	BASE_URL,
 	EXTENSIONS_LIST_URL,
-	MEREOS_STORAGE_KEYS
+	MEREOS_STORAGE_KEYS,
+	prechecksIncompleteError,
+	secureProfileMissingError,
+	tokenExpiredError
 } from './constant';
 import { addSectionSession, editSectionSession } from '../services/sessions.service';
 import { getRecordingSid } from '../services/twilio.services';
 import { bulkRegisterAIEvents, createAiEvent } from '../services/ai-event.services';
 import { bulkRegisterEvents, createEvent } from '../services/event.service';
 import i18next from 'i18next';
-import { closeModal, openModal } from '../ExamsPrechecks';
+import { openModal } from '../ExamsPrechecks';
 import { Notyf } from 'notyf';
 import { notifyTokenExpired } from './axios';
 import pkg from '../../package.json';
@@ -1513,8 +1516,59 @@ export const findConfigs = (configs, entities) => {
 };
 
 export const getSecureFeatures = () => {
-	const secureFeatures = JSON.parse(localStorage.getItem('secureFeatures'));
-	return secureFeatures;
+	// A failed init could store the string "undefined", which JSON.parse throws on.
+	try {
+		return JSON.parse(localStorage.getItem('secureFeatures'));
+	} catch {
+		return null;
+	}
+};
+
+// An empty entities list is a real profile with nothing to check; a missing profile is not.
+export const isSecureProfileLoaded = () => Array.isArray(getSecureFeatures()?.entities);
+
+// Each pre-check screen, the profile features that make it required, and the preChecksSteps
+// flag that screen sets when the candidate completes it (same mapping as showTab).
+const PRECHECK_REQUIREMENTS = [
+	{ tab: 'ExamPreparation', flag: 'examPreparation', features: examPreparationSteps },
+	{ tab: 'IdentityCardRequirement', flag: 'identityConfirmation', features: ['verify_id'] },
+	{ tab: 'runSystemDiagnostics', flag: 'diagnosticStep', features: systemDiagnosticSteps },
+	{ tab: 'SystemRequirements', flag: 'requirementStep', features: SYSTEM_REQUIREMENT_STEP },
+	{ tab: 'BrowserSecurity', flag: 'browserSecurity', features: BROWSER_SECURTIY_STEP },
+	{ tab: 'Prevalidationinstruction', flag: 'preValidation', features: ['verify_multiple_devices'] },
+	{ tab: 'IdentityVerificationScreenOne', flag: 'userPhoto', features: ['verify_candidate'] },
+	{ tab: 'IdentityVerificationScreenTwo', flag: 'identityCardPhoto', features: ['verify_id'] },
+	{ tab: 'IdentityVerificationScreenThree', flag: 'audioDetection', features: ['record_audio'] },
+	{ tab: 'IdentityVerificationScreenFour', flag: 'roomScanningVideo', features: ['record_room'] },
+	{ tab: 'MobileProctoring', flag: 'mobileConnection', features: ['mobile_proctoring'] },
+	{ tab: 'IdentityVerificationScreenFive', flag: 'screenSharing', features: ['record_screen'] },
+];
+
+// Required pre-checks the candidate hasn't completed, in screen order.
+export const getIncompletePrecheckSteps = () => {
+	const entities = getSecureFeatures()?.entities || [];
+	const completed = convertDataIntoParse('preChecksSteps') || {};
+	return PRECHECK_REQUIREMENTS.filter(({ flag, features }) =>
+		entities.some((entity) => features.includes(entity.key)) && completed[flag] !== true
+	);
+};
+
+// Why pre-checks can't be reported as completed, or null when they really are. Success
+// (50001) must only ever be sent when this returns null: an error or fallback path (missing
+// token, missing profile, skipped screens) must never count as completion.
+export const getPrecheckCompletionFailure = () => {
+	if (!getAuthenticationToken()) return tokenExpiredError;
+	if (!isSecureProfileLoaded()) return secureProfileMissingError;
+
+	const incomplete = getIncompletePrecheckSteps();
+	if (incomplete.length > 0) {
+		return {
+			...prechecksIncompleteError,
+			details: { missingSteps: incomplete.map(({ flag }) => flag) },
+			firstIncompleteTab: incomplete[0].tab,
+		};
+	}
+	return null;
 };
 
 export const checkForMultipleMicrophones = async () => {
@@ -2502,9 +2556,10 @@ export const handlePreChecksRedirection = () => {
 			return 'MobileProctoring';
 		} else if (!preChecksStep?.screenSharing && hasFeature('record_screen')) {
 			return 'IdentityVerificationScreenFive';
-		} else {
-			closeModal();
 		}
+		// Nothing left: showTab() with no screen finishes through closeModal(), which verifies
+		// completion. Calling closeModal() here as well reported completion twice.
+		return null;
 	} else {
 		if ((window.mereos.precheckCompleted && hasFeature('record_screen')) || navHistory?.includes('IdentityVerificationScreenFive')) {
 			return 'IdentityVerificationScreenFive';

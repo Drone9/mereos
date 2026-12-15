@@ -149,6 +149,20 @@ export const tokenExpiredError = {
 	message: 'token_expired_login_again_to_perform_this_action'
 };
 
+// The candidate's secure profile (which pre-checks and recordings apply) isn't in storage,
+// e.g. init() hasn't finished or failed. Nothing can be checked or recorded without it.
+export const secureProfileMissingError = {
+	type: 'error',
+	code: 40071,
+	message: 'secure_profile_missing'
+};
+
+export const prechecksIncompleteError = {
+	type: 'error',
+	code: 40019,
+	message: 'please_complete_your_prechecks'
+};
+
 export const languages = [
 	{name: 'English', value: 'english', src: `${ASSET_URL}/flag-of-uk.svg`, alt: '', keyword: 'en' },
 	{name: 'Spanish', value: 'spanish', src: `${ASSET_URL}/flag-of-spain.svg`, alt: '', keyword: 'es' },

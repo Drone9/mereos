@@ -1293,6 +1293,30 @@ font-style:var(--font-style);}
 	.orange-hollow-btn:disabled {
 		opacity: 0.5;
 	}
+}
+
+/* Inline loader shown inside a button while its action runs (e.g. Upload). */
+.button-spinner {
+	display: inline-block;
+	width: 14px;
+	height: 14px;
+	margin: 0 6px 2px 0;
+	vertical-align: middle;
+	border: 2px solid currentColor;
+	border-right-color: transparent;
+	border-radius: 50%;
+	box-sizing: border-box;
+	animation: mereos-button-spin 0.7s linear infinite;
+}
+
+@keyframes mereos-button-spin {
+	to { transform: rotate(360deg); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+	.button-spinner {
+		animation-duration: 1.5s;
+	}
 }`;
 
 export const browserSecurityCss =`.browswer-security-test-screen {

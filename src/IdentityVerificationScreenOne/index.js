@@ -354,16 +354,17 @@ export const IdentityVerificationScreenOne = async (tabContent) => {
 	};
 
 	const uploadUserCapturedPhoto = async () => {
+		if (state.isUploading) return;
 		try {
-			state.isUploading = true;
-			renderUI();
 			state = {
 				...state,
+				isUploading: true,
 				msg: {
 					type: 'loading',
 					text: 'file_is_being_uploaded',
 				},
 			};
+			renderUI();
     
 			const blob = dataURIToBlob(state.imageSrc);
     
@@ -492,7 +493,7 @@ export const IdentityVerificationScreenOne = async (tabContent) => {
         
 		if (state.captureMode === 'retake' && !state.isProcessing) {
 			contentHTML += `
-                <button class="orange-hollow-btn" id="retake-btn">
+                <button class="orange-hollow-btn" id="retake-btn" ${state.isUploading ? 'disabled' : ''}>
                     ${i18next.t('retake_photo')}
                 </button>
             `;
@@ -519,7 +520,7 @@ export const IdentityVerificationScreenOne = async (tabContent) => {
 			const isDisabled = state.isUploading || state.msg.type !== 'successful' || state.isProcessing ? 'disabled' : '';
 			contentHTML += `
                 <button class="orange-filled-btn" id="upload-btn" ${isDisabled}>
-                    ${i18next.t('upload')}
+                    ${state.isUploading ? '<span class="button-spinner" aria-hidden="true"></span>' : ''}${i18next.t('upload')}
                 </button>
             `;
 		}
@@ -538,6 +539,7 @@ export const IdentityVerificationScreenOne = async (tabContent) => {
 		const retakeBtn = tabContent.querySelector('#retake-btn');
 		if (retakeBtn) {
 			retakeBtn.addEventListener('click', () => {
+				if (state.isUploading) return;
 				state = {
 					...state,
 					imageSrc: null,

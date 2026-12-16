@@ -573,11 +573,9 @@ export const IdentityVerificationScreenTwo = async (tabContent) => {
 		if (currentState.isUploading) return; 
         
 		try {
-			currentState.isUploading = true;
-			renderUI();
-
 			currentState = {
 				...currentState,
+				isUploading: true,
 				msg: {
 					type: 'loading',
 					text: 'file_is_being_uploaded'
@@ -759,9 +757,9 @@ export const IdentityVerificationScreenTwo = async (tabContent) => {
 		} else {
 			if (currentState.captureMode !== 'uploaded_photo') {
 				buttonsHTML = `
-                    <button class="orange-filled-btn" data-action="restart">${i18next.t('retake_id_photo')}</button>
-                    <button class="orange-filled-btn" data-action="upload" ${currentState.msg.type === 'successful' ? '' : 'disabled'}>
-                        ${i18next.t('upload')}
+                    <button class="orange-filled-btn" data-action="restart" ${currentState.isUploading ? 'disabled' : ''}>${i18next.t('retake_id_photo')}</button>
+                    <button class="orange-filled-btn" data-action="upload" ${currentState.msg.type === 'successful' && !currentState.isUploading ? '' : 'disabled'}>
+                        ${currentState.isUploading ? '<span class="button-spinner" aria-hidden="true"></span>' : ''}${i18next.t('upload')}
                     </button>
                 `;
 			} else {

@@ -6,6 +6,7 @@ import {
 	getNetworkUploadSpeed,
 	getRAMInfo,
 	getSecureFeatures,
+	isSecureProfileLoaded,
 	logger,
 	registerEvent,
 	sentryExceptioMessage,
@@ -13,6 +14,12 @@ import {
 } from '../utils/functions';
 import { ASSET_URL } from '../utils/constant';
 import { showTab } from '../ExamsPrechecks';
+
+// Each run of the screen gets an id. Results from an older run (the screen re-rendered, e.g.
+// after a reload or session-resume navigation) are ignored, and Continue stays disabled until
+// the latest run has finished all of its checks.
+let activeRunId = 0;
+let initialChecksDone = false;
 
 const ramGreen = `${ASSET_URL}/ram-icon-green.svg`;
 const cpuGreen = `${ASSET_URL}/cpu-icon-green.svg`;
@@ -408,7 +415,8 @@ const updateContinueButtonState = () => {
 
 	const continueBtn = window.mereos.shadowRoot.getElementById('requirementContinueBtn');
 	if (continueBtn) {
-		continueBtn.disabled = !allDiagnosticsPassed;
+		// Empty item lists pass every(), so also require the profile and a finished run.
+		continueBtn.disabled = !initialChecksDone || !isSecureProfileLoaded() || !allDiagnosticsPassed;
 	}
 };
 
@@ -434,6 +442,9 @@ export const SystemRequirement = async (tab1Content) => {
 		logger.error('Element with id "SystemRequirements" not found.');
 		return;
 	}
+	const runId = ++activeRunId;
+	const isStale = () => runId !== activeRunId;
+	initialChecksDone = false;
 	renderUI(tab1Content);
 
 	try {
@@ -450,6 +461,7 @@ export const SystemRequirement = async (tab1Content) => {
 
 		if (verifyRam) {
 			promises.push(getRAMInfo().then(resp => {
+				if (isStale()) return false;
 				updatePersistData('session', { RAMSpeed: resp });
 				const ram_info = (parseInt(resp?.capacity) / (1024 ** 3)).toFixed(0);
 				const isGoodRam = Number(ram_info) >= profileSettings?.ram_size;
@@ -462,6 +474,7 @@ export const SystemRequirement = async (tab1Content) => {
 
 		if (verifyCPU) {
 			promises.push(getCPUInfo().then(resp => {
+				if (isStale()) return false;
 				updatePersistData('session', { CPUSpeed: resp });
 				const isGoodCpu = Number(resp?.noOfPrcessor) >= profileSettings?.cpu_size;
 				setElementStatus('cpu', { success: cpuGreen, failure: cpuRed }, isGoodCpu);
@@ -476,6 +489,7 @@ export const SystemRequirement = async (tab1Content) => {
 			promises.push(
 				getNetworkUploadSpeed()
 					.then(network => {
+						if (isStale()) return false;
 						console.log('[mereos] Upload speed result:', network, 'minimum:', profileSettings?.upload_speed);
 						updatePersistData('session', { uploadSpeed: network });
 						const isGoodUpload = Number(network?.speedMbps) >= profileSettings?.upload_speed;
@@ -483,6 +497,7 @@ export const SystemRequirement = async (tab1Content) => {
 						return isGoodUpload;
 					})
 					.catch(error => {
+						if (isStale()) return false;
 						console.error('[mereos] Upload speed check failed:', error);
 						logger.error('Error checking upload speed:', error);
 						setElementStatus('upload_speed', { success: uploadSpeedGreen, failure: uploadSpeedRed }, false);
@@ -499,6 +514,7 @@ export const SystemRequirement = async (tab1Content) => {
 			promises.push(
 				getNetworkDownloadSpeed()
 					.then(network => {
+						if (isStale()) return false;
 						console.log('[mereos] Download speed result:', network, 'minimum:', profileSettings?.download_speed);
 						updatePersistData('session', { downloadSpeed: network });
 						const isGoodDownload = Number(network.speedMbps) >= profileSettings?.download_speed;
@@ -506,6 +522,7 @@ export const SystemRequirement = async (tab1Content) => {
 						return isGoodDownload;
 					})
 					.catch(error => {
+						if (isStale()) return false;
 						console.error('[mereos] Download speed check failed:', error);
 						logger.error('Error checking download speed:', error);
 						sentryExceptioMessage(error, { type: 'error', message: 'Error checking download speed' });
@@ -520,11 +537,19 @@ export const SystemRequirement = async (tab1Content) => {
 		}
 
 		await Promise.all(promises);
+		if (isStale()) return;
 
+		initialChecksDone = true;
 		updateContinueButtonState();
 		updateRefreshButtonVisibility();
 
 	} catch (error) {
+		if (isStale()) return;
+		// A check threw outside its own catch: let the candidate retry instead of leaving
+		// the screen stuck with no enabled button.
+		initialChecksDone = true;
+		updateContinueButtonState();
+		updateRefreshButtonVisibility();
 		sentryExceptioMessage(error, { type: 'error', message: `Error running system requirement` });
 		logger.error('Error running system requirement:', error);
 	}

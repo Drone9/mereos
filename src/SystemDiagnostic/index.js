@@ -5,6 +5,7 @@ import {
 	checkMicrophone,
 	getLocation,
 	getSecureFeatures, 
+	isSecureProfileLoaded,
 	logger, 
 	registerEvent, 
 	sentryExceptioMessage, 
@@ -17,6 +18,11 @@ let cameraStream = null;
 let audioStream = null;
 let locationMonitorInterval = null;
 let locationErrorRegistered = false;
+// Each run of the screen gets an id. Results from an older run (the screen re-rendered, e.g.
+// after a reload or language/session-resume navigation) are ignored, and Continue stays
+// disabled until the latest run has finished all of its checks.
+let activeRunId = 0;
+let initialChecksDone = false;
 
 const videoGreen = `${ASSET_URL}/video-camera-green.svg`;
 const microPhoneGreen = `${ASSET_URL}/microphone-green.svg`;
@@ -127,6 +133,8 @@ const addDiagnosticItemClickEvents = () => {
 		}
         
 		element.addEventListener('click', async () => {
+			const continueBtn = window.mereos.shadowRoot.getElementById('diagnosticContinueBtn');
+			if (continueBtn) continueBtn.disabled = true;
 			const result = await checkFunction();
 			setElementStatus(id, { success: successIconMap[id], failure: failureIconMap[id] }, result);
 			updateContinueButtonState();
@@ -312,7 +320,8 @@ const updateContinueButtonState = () => {
 
 	const continueBtn = window.mereos.shadowRoot.getElementById('diagnosticContinueBtn');
 	if (continueBtn) {
-		continueBtn.disabled = !allDiagnosticsPassed;
+		// Empty item lists pass every(), so also require the profile and a finished run.
+		continueBtn.disabled = !initialChecksDone || !isSecureProfileLoaded() || !allDiagnosticsPassed;
 	}
 };
 
@@ -388,6 +397,10 @@ export const SystemDiagnostics = async (tab1Content) => {
 		logger.error('Element with id "runSystemDiagnostics" not found.');
 		return;
 	}
+	const runId = ++activeRunId;
+	const isStale = () => runId !== activeRunId;
+	const stopStream = (stream) => stream?.getTracks?.().forEach(track => track.stop());
+	initialChecksDone = false;
 	renderUI(tab1Content);
 
 	try {
@@ -401,6 +414,7 @@ export const SystemDiagnostics = async (tab1Content) => {
 
 		if (recordVideo) {
 			promises.push(checkCamera().then(stream => {
+				if (isStale()) { stopStream(stream); return stream; }
 				cameraStream = stream; 
 				setElementStatus('webcam', { success: videoGreen, failure: videoRed }, stream);
 				if (!stream) {
@@ -421,6 +435,7 @@ export const SystemDiagnostics = async (tab1Content) => {
 
 		if (recordAudio) {
 			promises.push(checkMicrophone().then(stream => {
+				if (isStale()) { stopStream(stream); return stream; }
 				audioStream = stream; 
 				setElementStatus('microphone', { success: microPhoneGreen, failure: microPhoneRed }, stream);
 				if (!stream) {
@@ -441,6 +456,7 @@ export const SystemDiagnostics = async (tab1Content) => {
 
 		if (trackLocation) {
 			promises.push(getLocation().then(location => {
+				if (isStale()) return location;
 				updatePersistData('session', { location });
 				setElementStatus('location', { success: locationGreen, failure: locationRed }, location);
 				if (!location) {
@@ -462,19 +478,28 @@ export const SystemDiagnostics = async (tab1Content) => {
 		}
 
 		await Promise.all(promises);
+		if (isStale()) return;
         
 		if (cameraStream) cameraStream.getTracks().forEach(track => track.stop());
 		if (audioStream) audioStream.getTracks().forEach(track => track.stop());
 
+		initialChecksDone = true;
 		updateContinueButtonState();
 		updateRefreshButtonVisibility();
     
 	} catch (error) {
+		if (!isStale()) {
+			initialChecksDone = true;
+			updateContinueButtonState();
+			updateRefreshButtonVisibility();
+		}
 		sentryExceptioMessage(error,{type:'error',message:`Error running diagnostics`});
 		logger.error('Error running diagnostics:', error);
 	} finally {
-		if (cameraStream) cameraStream.getTracks().forEach(track => track.stop());
-		if (audioStream) audioStream.getTracks().forEach(track => track.stop());
+		if (!isStale()) {
+			if (cameraStream) cameraStream.getTracks().forEach(track => track.stop());
+			if (audioStream) audioStream.getTracks().forEach(track => track.stop());
+		}
 	}
 };
 

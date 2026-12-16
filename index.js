@@ -21,6 +21,7 @@ import { initSentry } from './src/utils/sentry';
 import { acquireAssessmentTabLock, assessmentTabBlockedError, ensureAssessmentTabLock, releaseAssessmentTabLock } from './src/utils/tabLock';
 import * as Sentry from '@sentry/browser';
 import { disposeAiModel } from './src/utils/aiModel';
+import { exitSessionFullscreen, isFullscreenActive, requestSessionFullscreen } from './src/utils/fullscreen';
 
 initSentry('production');
 
@@ -383,9 +384,21 @@ async function start_session(callback) {
 		safeInvokeCallback(cb, payload);
 	};
 
+	// force_full_screen: enter full screen right away instead of showing the modal first.
+	// Browsers only allow this during the candidate's click, so it must run before any await.
+	let autoFullscreenRequested = false;
+	let wasFullscreen = false;
+	let startRecordingReached = false;
+
 	try {
 		if (!ensureAssessmentTabLock()) {
 			return safeInvokeCallback(callback, assessmentTabBlockedError);
+		}
+
+		if (!window.mereos?.sessionActive && getSecureFeatures()?.entities?.some(entity => entity.key === 'force_full_screen')) {
+			wasFullscreen = isFullscreenActive();
+			autoFullscreenRequested = true;
+			requestSessionFullscreen();
 		}
 
 		window.mereos.startRecordingCallBack = callback;
@@ -590,6 +603,8 @@ async function start_session(callback) {
 			 * Await so errors propagate here and invokeCallback runs in the catch below.
 			 * Success/error callbacks for recording also fire inside startRecording.
 			 */
+			// From here on, startRecording owns full screen (and exits it on a failed start).
+			startRecordingReached = true;
 			await startRecording();
 		} else {
 			invokeCallback({
@@ -625,6 +640,12 @@ async function start_session(callback) {
 			details: err,
 			code: 40004
 		});
+	} finally {
+		// The session was refused before recording began (token, pre-checks, room creation...):
+		// don't leave the candidate stuck in full screen we entered for them.
+		if (autoFullscreenRequested && !startRecordingReached && !wasFullscreen && !window.mereos?.sessionActive) {
+			exitSessionFullscreen();
+		}
 	}
 }
 

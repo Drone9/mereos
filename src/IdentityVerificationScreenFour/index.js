@@ -550,13 +550,13 @@ export const IdentityVerificationScreenFour = async (tabContent) => {
 			btnContainer.querySelector('.orange-filled-btn').addEventListener('click', handleStopRecording);
 		} else if (recordingMode === 'stopRecording' || recordingMode === 'uploaded_file') {
 			btnContainer.insertAdjacentHTML('beforeend', `
-				<button class="orange-hollow-btn">${i18next.t('reset')}</button>
+				<button class="orange-hollow-btn" ${loading ? 'disabled' : ''}>${i18next.t('reset')}</button>
 			`);
 			btnContainer.querySelector('.orange-hollow-btn').addEventListener('click', handleRestartRecording);
 
 			if (recordingMode !== 'uploaded_file') {
 				btnContainer.insertAdjacentHTML('beforeend', `
-					<button class="orange-filled-btn" ${loading ? 'disabled' : ''}>${i18next.t('upload')}</button>
+					<button class="orange-filled-btn" ${loading ? 'disabled' : ''}>${loading ? '<span class="button-spinner" aria-hidden="true"></span>' : ''}${i18next.t('upload')}</button>
 				`);
 				btnContainer.querySelector('.orange-filled-btn').addEventListener('click', uploadUserRoomVideo);
 			} else {

@@ -10,6 +10,11 @@ let resizeCheckPending = false;
 let resizeListenerActive = false;
 
 let escapeGuardUntil = 0;
+// Full-screen request started from start_session while the candidate's click still counts
+// as a user gesture. initializeForceFullscreen() waits on it instead of showing the modal.
+let pendingAutoFullscreen = null;
+let forcedResizeTimeout = null;
+let forcedResizeListener = null;
 
 const isEffectivelyFullscreen = () => {
 	const apiFullscreen = !!(document.fullscreenElement ||
@@ -391,6 +396,44 @@ export const forceFullScreen = () => {
 	});
 };
 
+export const isFullscreenActive = () => isEffectivelyFullscreen();
+
+/**
+ * Enters full screen automatically for a force_full_screen session. Browsers only allow
+ * requestFullscreen() during a user gesture, so call this synchronously from start_session
+ * (before any await) while the candidate's click is still active. Never rejects: when the
+ * browser refuses, initializeForceFullscreen() falls back to the modal.
+ */
+export const requestSessionFullscreen = () => {
+	if (isEffectivelyFullscreen()) return Promise.resolve(true);
+	if (pendingAutoFullscreen) return pendingAutoFullscreen;
+
+	let attempt;
+	try {
+		attempt = forceFullScreen().then(() => true);
+	} catch (error) {
+		attempt = Promise.reject(error);
+	}
+	pendingAutoFullscreen = attempt
+		.catch((error) => {
+			logger.warn('Automatic full screen was refused, the modal will ask the candidate:', error);
+			return false;
+		})
+		.finally(() => {
+			pendingAutoFullscreen = null;
+		});
+	return pendingAutoFullscreen;
+};
+
+/** Leaves full screen entered by requestSessionFullscreen() when the session did not start. */
+export const exitSessionFullscreen = () => {
+	if (pendingAutoFullscreen) {
+		pendingAutoFullscreen.then(() => exitApiFullscreenIfActive());
+		return;
+	}
+	exitApiFullscreenIfActive();
+};
+
 const handleResize = () => {
 	if (fullscreenTransitionInProgress) {
 		return;
@@ -458,18 +501,24 @@ export const initializeForceFullscreen = () => {
 	
 	const cleanupMonitor = initializeFullscreenMonitor();
 
-	const showInitialModal = () => {
+	let disposed = false;
+
+	// Go full screen on our own first (start_session already asked while the click was
+	// active). The modal is only the fallback for when the browser refuses.
+	const enterFullscreenAutomatically = async () => {
 		if (isEffectivelyFullscreen()) return;
+		const entered = await (pendingAutoFullscreen || requestSessionFullscreen());
+		if (disposed) return;
+		if (entered || isEffectivelyFullscreen()) {
+			if (window.mereos.forceFullscreenModal?.isOpen) window.mereos.forceFullscreenModal.remove();
+			return;
+		}
 		showForceFullscreenModal({ isInitialWarning: true });
 	};
-
-	if (window.requestAnimationFrame) {
-		window.requestAnimationFrame(() => {
-			setTimeout(showInitialModal, 100);
-		});
-	} else {
-		setTimeout(showInitialModal, 100);
-	}
+	enterFullscreenAutomatically().catch((error) => {
+		logger.error('Automatic full screen failed:', error);
+		if (!disposed && !isEffectivelyFullscreen()) showForceFullscreenModal({ isInitialWarning: true });
+	});
 
 	registerFullscreenExitCallback(() => {
 		if (!fullscreenTransitionInProgress) {
@@ -477,9 +526,23 @@ export const initializeForceFullscreen = () => {
 		}
 	});
 
+	// Resizing the window means it is no longer full screen: ask the candidate to go back.
+	forcedResizeListener = () => {
+		clearTimeout(forcedResizeTimeout);
+		forcedResizeTimeout = setTimeout(() => {
+			if (disposed || fullscreenTransitionInProgress || pendingAutoFullscreen) return;
+			if (!isEffectivelyFullscreen()) {
+				showForceFullscreenModal({ isInitialWarning: false });
+			}
+		}, 250);
+	};
+	window.addEventListener('resize', forcedResizeListener);
+
 	detectWindowResize();
 
 	return () => {
+		disposed = true;
+		removeForcedResizeListener();
 		cleanupMonitor();
 		unregisterFullscreenExitCallback();
 		if (window.mereos.forceFullscreenModal) {
@@ -493,6 +556,15 @@ export const initializeForceFullscreen = () => {
 		clearTimeout(resizeTimeout);
 		resizeCheckPending = false;
 	};
+};
+
+const removeForcedResizeListener = () => {
+	clearTimeout(forcedResizeTimeout);
+	forcedResizeTimeout = null;
+	if (forcedResizeListener) {
+		window.removeEventListener('resize', forcedResizeListener);
+		forcedResizeListener = null;
+	}
 };
 
 const exitApiFullscreenIfActive = () => {
@@ -517,6 +589,7 @@ const exitApiFullscreenIfActive = () => {
 
 export const cleanupForceFullscreen = () => {
 	exitApiFullscreenIfActive();
+	removeForcedResizeListener();
 
 	if (window.mereos.cleanupForceFullscreen) {
 		window.mereos.cleanupForceFullscreen();

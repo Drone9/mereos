@@ -154,8 +154,6 @@ const abortFailedSessionStart = async (error) => {
 	});
 };
 
-// Undoes a half-finished start: disconnects the room (so nothing keeps recording),
-// releases devices and lockdown, and marks the session as not running.
 const teardownFailedSessionStart = async ({ keepScreenShare = false } = {}) => {
 	window.mereos.isStoppingSession = true;
 	window.mereos.isReleasingMedia = true;
@@ -215,19 +213,29 @@ const resolveStartPermissionType = async (error = null, hint = null) => {
 	const secureFeatures = getSecureFeatures();
 	const hasVideo = findConfigs(['record_video'], secureFeatures?.entities).length > 0;
 	const hasAudio = findConfigs(['record_audio'], secureFeatures?.entities).length > 0;
+	const queryState = async (permissionName) => {
+		try {
+			return (await navigator.permissions.query({ name: permissionName })).state;
+		} catch {
+			return null; // Permissions API can't query this (e.g. Firefox)
+		}
+	};
+
+	const cameraState = hasVideo ? await queryState('camera') : null;
+	const microphoneState = hasAudio ? await queryState('microphone') : null;
+	// If both are blocked, camera comes first; after Reconnect the microphone modal follows.
+	if (cameraState === 'denied') return 'camera';
+	if (microphoneState === 'denied') return 'microphone';
+
 	const errorText = `${error?.message || ''} ${error?.name || ''} ${error?.constraint || ''}`.toLowerCase();
 
 	if (/audio|microphone/.test(errorText)) return 'microphone';
 	if (/video|camera/.test(errorText)) return 'camera';
 
 	const isMediaPermissionDenied = async (kind) => {
-		const permissionName = kind === 'audio' ? 'microphone' : 'camera';
-
-		try {
-			const status = await navigator.permissions.query({ name: permissionName });
-			if (status.state === 'denied') return true;
-			if (status.state === 'granted') return false;
-		} catch { /* Permissions API may be unavailable */ }
+		const knownState = kind === 'audio' ? microphoneState : cameraState;
+		// A known state that isn't 'denied' means this device isn't the blocked one.
+		if (knownState) return false;
 
 		try {
 			const constraints = buildIndependentMediaConstraints(kind === 'audio' ? 'audio' : 'video');
@@ -239,8 +247,8 @@ const resolveStartPermissionType = async (error = null, hint = null) => {
 		}
 	};
 
-	if (hasAudio && await isMediaPermissionDenied('audio')) return 'microphone';
 	if (hasVideo && await isMediaPermissionDenied('video')) return 'camera';
+	if (hasAudio && await isMediaPermissionDenied('audio')) return 'microphone';
 
 	if (hint === 'microphone' || hint === 'camera') return hint;
 	if (hasAudio && !hasVideo) return 'microphone';
@@ -670,7 +678,10 @@ const handleDeviceLost = async (kind, isUserDisabled = false, track, trackType) 
 
 		if (session?.sessionStatus === 'Attending') {
 			showToast('error', isVideo ? 'enable_camera_permissions' : 'enable_microphone_permissions');
-			showPermissionModal(permissionType);
+			const openModal = container.getElementById?.('permissionModal') || container.querySelector?.('#permissionModal');
+			if (isVideo || openModal?.getAttribute('data-permission-type') !== 'camera') {
+				showPermissionModal(permissionType);
+			}
 		}
 
 		if (window.mereos?.startRecordingCallBack) {
@@ -794,8 +805,6 @@ const runDeviceLostCheck = async (track, trackType) => {
 		}
 	} catch { }
 
-	// With pause/resume the published camera track is a canvas copy that never ends and has
-	// no device id, so check the real camera track behind it.
 	const deviceMst = getDeviceMediaTrack(track, permissionType);
 	const deviceId = deviceMst?.getSettings?.()?.deviceId || getTrackDeviceId(track);
 
@@ -814,6 +823,8 @@ const runDeviceLostCheck = async (track, trackType) => {
 			}
 			return;
 		}
+
+		if (await recoverMicrophoneTrack()) return;
 
 		// A dead microphone track never comes back on its own: the candidate reconnects it from the modal.
 		const present = await isDevicePresent(kind, deviceId);
@@ -837,6 +848,35 @@ const runDeviceLostCheck = async (track, trackType) => {
 	}
 };
 
+let microphoneRecovery = null;
+const recoverMicrophoneTrack = () => {
+	// The track's 'stopped' and 'ended' events both land here; share one attempt.
+	if (microphoneRecovery) return microphoneRecovery;
+
+	microphoneRecovery = (async () => {
+		const room = window.mereos?.roomInstance;
+		// While paused the microphone is disabled on purpose; a new track would unmute it.
+		if (!room?.localParticipant || isRecordingPaused || window.mereos?.isReleasingMedia) return false;
+		if (window.mereos?.lostPermissionTypes?.has('microphone')) return false;
+		if (await isPermissionStateDenied('microphone')) return false;
+
+		try {
+			const audioStream = await acquireIndependentMediaStream('audio');
+			await cleanupCameraTracks(room, 'audio');
+			await publishIndependentAudioTrack(room, audioStream);
+			logger.info('Microphone track ended but access is still allowed; republished a new track.');
+			return true;
+		} catch (error) {
+			logger.error('Microphone track recovery failed:', error);
+			return false;
+		}
+	})().finally(() => {
+		microphoneRecovery = null;
+	});
+
+	return microphoneRecovery;
+};
+
 const getDeviceMediaTrack = (track, permissionType) => {
 	if (permissionType === 'camera'
 		&& track === window.mereos?.sessionTwilioVideoTrack
@@ -855,8 +895,6 @@ const setupTrackStoppedListeners = (track, trackType) => {
 		void runDeviceLostCheck(track, trackType);
 	};
 
-	// Pause disables the microphone on purpose; probing it then can fail on exclusive-mode
-	// devices and wrongly show "microphone lost".
 	const onDisabled = () => {
 		if (!isRecordingPaused) onDeviceIssue();
 	};
@@ -1028,8 +1066,6 @@ const publishCanvasVideoTrack = async (room, preAcquiredStream = null) => {
 
 let screenCanvasSetupInFlight = null;
 
-// A second setup (e.g. reshare while the first is still starting) must wait, or its cleanup
-// tears down the capture the first one is building.
 export const publishCanvasScreenTrack = async (room, screenStream) => {
 	if (screenCanvasSetupInFlight) {
 		await screenCanvasSetupInFlight.catch(() => {});
@@ -1348,8 +1384,6 @@ const restoreIndependentVideoTrack = async (deadTrack = null) => {
 	}
 };
 
-// Shows the camera preview, with AI detection when enabled. If AI can't start, the preview
-// is still shown so the candidate sees their camera.
 const showCameraView = async (room, twilioStream, secureFeatures) => {
 	if (secureFeatures?.entities?.filter((entity) => aiEventsFeatures.includes(entity.key))?.length) {
 		const aiResult = await startAIWebcam(room, twilioStream);
@@ -1440,13 +1474,9 @@ const buildReconnectMediaConstraints = (reconnectType, secureFeatures) => {
 	return { mediaConstraints, needsVideo, needsAudio };
 };
 
-// Network-quality, reconnect and disconnect handling for the session room. Also used for a
-// room created by Reconnect, which would otherwise never detect a later disconnect.
 const attachRoomLifecycleHandlers = (room, secureFeatures, pauseAndResumeEnabled) => {
 	const localParticipant = room?.localParticipant;
 
-	// Report only when the connection drops into "poor", not on every 1↔2 flicker, which
-	// otherwise sends hundreds of events on a flaky connection.
 	let isNetworkPoor = false;
 	localParticipant.on('networkQualityLevelChanged', (level) => {
 		const poor = level <= 2;
@@ -1599,8 +1629,6 @@ const attachRoomLifecycleHandlers = (room, secureFeatures, pauseAndResumeEnabled
 
 const ROOM_RECONNECT_WAIT_MS = 30000;
 
-// Twilio retries a dropped connection by itself; give it time instead of tearing the room
-// (and the screen recording on it) down.
 const waitForRoomReconnect = (room) => new Promise((resolve) => {
 	if (room.state !== 'reconnecting') {
 		resolve();
@@ -1627,8 +1655,6 @@ const ensureActiveRoom = async (session) => {
 	}
 
 	if (existing) {
-		// Disconnecting stops every published track; without pause/resume the screen track is the
-		// candidate's real share, so take it off the old room first and republish it below.
 		for (const { track } of Array.from(existing.localParticipant?.videoTracks?.values() || [])) {
 			if (!track?.name?.includes('screen-share')) continue;
 			try {
@@ -1691,13 +1717,14 @@ const hasLiveDeviceTrack = (publications) => Array.from(publications?.values() |
 const findDeviceLostDuringStart = async (room, secureFeatures) => {
 	if (!room?.localParticipant) return null;
 
-	if (findConfigs(['record_audio'], secureFeatures?.entities).length
-		&& (!hasLiveDeviceTrack(room.localParticipant.audioTracks) || await isPermissionStateDenied('microphone'))) {
-		return 'microphone';
-	}
+	// Same order as resolveStartPermissionType: camera first, then microphone.
 	if (findConfigs(['record_video'], secureFeatures?.entities).length
 		&& (!hasLiveDeviceTrack(room.localParticipant.videoTracks) || await isPermissionStateDenied('camera'))) {
 		return 'camera';
+	}
+	if (findConfigs(['record_audio'], secureFeatures?.entities).length
+		&& (!hasLiveDeviceTrack(room.localParticipant.audioTracks) || await isPermissionStateDenied('microphone'))) {
+		return 'microphone';
 	}
 	return null;
 };
@@ -2136,8 +2163,6 @@ const startRecordingInternal = async () => {
 						if (secureFeatures?.entities?.filter(entity => aiEventsFeatures.includes(entity.key))?.length) {
 							const aiResult = await startAIWebcam(room, twilioStream);
 							if (aiResult?.success === false) {
-								// startAIWebcam already sent 40061. Disconnect so Twilio doesn't keep
-								// recording a session the backend never hears about.
 								await teardownFailedSessionStart({ keepScreenShare: true });
 								// Without this the candidate saw nothing and didn't know to retry.
 								showToast('error', aiResult.isAiModelLoadError ? 'ai_model_failed_to_load' : 'failed_to_start_ai_webcam');
@@ -2690,8 +2715,6 @@ const setupWebcam = async (mediaStream) => {
 				webcamContainer.style.cursor = 'move';
 			};
 
-			// The container is reused on every camera restore; drop the previous drag listeners
-			// so they don't pile up on document.
 			webcamContainer.cleanupDrag?.();
 			webcamContainer.addEventListener('mousedown', handleMouseDown);
 			document.addEventListener('mousemove', handleMouseMove);
@@ -2790,8 +2813,6 @@ const startAIWebcam = async (room, mediaStream) => {
 
 		processingVideo.play().catch((error) => logger.error('startAIWebcam: video.play() failed', error));
 
-		// If the camera dies before its first frame, metadata never loads; without a timeout the
-		// whole start (and every Reconnect click waiting on it) hangs forever.
 		await new Promise((resolve, reject) => {
 			const applySize = () => {
 				clearTimeout(timer);
@@ -2811,8 +2832,6 @@ const startAIWebcam = async (room, mediaStream) => {
 		});
 
 		const session = convertDataIntoParse('session');
-		// Counted from the clock, not interval ticks: timers slow down in background tabs, which
-		// made violation start/end times drift.
 		const baseSeconds = (session?.quizStartTime ? parseInt((getTimeInSeconds({ isUTC: true }) - session?.quizStartTime) / 1000) : 0) + 1;
 		const loopStartedAt = Date.now();
 		let seconds = baseSeconds;
@@ -3264,9 +3283,6 @@ export function VideoChat(room) {
 				handleParticipant(participant);
 			});
 
-			// The phone's connection is retrying. Only warn: releasing media here used to disconnect
-			// the laptop's room too and end the whole recording over a short phone blip. A phone that
-			// is really gone is handled by the socket 'violation' message.
 			room.on('participantReconnecting', () => {
 				showToast('error', findConfigs(['mobile_proctoring'], secureFeatures?.entities).length > 0
 					? 'mobile_phone_disconnected'
@@ -3346,8 +3362,6 @@ export const stopAllRecordings = async () => {
 	try {
 		const secureFeatures = getSecureFeatures();
 		const session = convertDataIntoParse('session');
-		// stopRecording always sets isStoppingSession, so it can't be used here: a session that was
-		// already terminated (disconnect, force closure, failed start) must stay Terminated.
 		const finalSessionStatus = session?.sessionStatus === 'Terminated' ? 'Terminated' : 'Completed';
 
 		// The visibility/blur listeners are removed by unlockBrowserFromContent below.

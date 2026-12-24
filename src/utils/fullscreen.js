@@ -1,5 +1,5 @@
 import i18next from 'i18next';
-import { checkForceClosureViolation, logger, registerEvent, sentryExceptioMessage, showToast } from './functions';
+import { checkForceClosureViolation, ensureMereosGlobal, logger, registerEvent, sentryExceptioMessage, showToast } from './functions';
 
 let fullscreenExitCallback = null;
 let resizeTimeout;
@@ -10,8 +10,6 @@ let resizeCheckPending = false;
 let resizeListenerActive = false;
 
 let escapeGuardUntil = 0;
-// Full-screen request started from start_session while the candidate's click still counts
-// as a user gesture. initializeForceFullscreen() waits on it instead of showing the modal.
 let pendingAutoFullscreen = null;
 let forcedResizeTimeout = null;
 let forcedResizeListener = null;
@@ -34,7 +32,7 @@ const isEffectivelyFullscreen = () => {
 
 export const initializeFullscreenMonitor = () => {
 	let fullscreenCheckInterval = null;
-	window.mereos = window.mereos || {};
+	ensureMereosGlobal();
 	window.mereos.lastFullscreenState = false;
 
 	const handleFullscreenChange = () => {
@@ -398,12 +396,6 @@ export const forceFullScreen = () => {
 
 export const isFullscreenActive = () => isEffectivelyFullscreen();
 
-/**
- * Enters full screen automatically for a force_full_screen session. Browsers only allow
- * requestFullscreen() during a user gesture, so call this synchronously from start_session
- * (before any await) while the candidate's click is still active. Never rejects: when the
- * browser refuses, initializeForceFullscreen() falls back to the modal.
- */
 export const requestSessionFullscreen = () => {
 	if (isEffectivelyFullscreen()) return Promise.resolve(true);
 	if (pendingAutoFullscreen) return pendingAutoFullscreen;
@@ -497,14 +489,12 @@ export const unregisterFullscreenExitCallback = () => {
 };
 
 export const initializeForceFullscreen = () => {
-	window.mereos = window.mereos || {};
+	ensureMereosGlobal();
 	
 	const cleanupMonitor = initializeFullscreenMonitor();
 
 	let disposed = false;
 
-	// Go full screen on our own first (start_session already asked while the click was
-	// active). The modal is only the fallback for when the browser refuses.
 	const enterFullscreenAutomatically = async () => {
 		if (isEffectivelyFullscreen()) return;
 		const entered = await (pendingAutoFullscreen || requestSessionFullscreen());

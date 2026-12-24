@@ -351,46 +351,96 @@ body {
   top: 0;
   width: 100%;
   height: 100%;
-  overflow: auto;
-  background-color: rgba(0, 0, 0, 0.5);
+  overflow: hidden;
+  background-color: rgba(10, 12, 16, 0.6);
+  -webkit-backdrop-filter: blur(4px);
+  backdrop-filter: blur(4px);
 }
-  
+
 .modal-content {
   display: flex;
   flex-direction: column;
-  width: 830px;
+  box-sizing: border-box;
+  width: min(880px, calc(100vw - 32px));
+  height: min(600px, calc(100vh - 48px));
   position: fixed;
   top: 50%;
-  height: 530px;
   left: 50%;
   z-index: 99999999999999999;
   transform: translate(-50%, -50%);
   background: var(--theme-mode);
-  box-shadow: 0px 10px 50px rgba(0, 0, 0, 0.1);
-  border-radius: 5px;
+  border: 1px solid rgba(127, 127, 127, 0.18);
+  border-radius: 16px;
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.35), 0 2px 8px rgba(0, 0, 0, 0.15);
   font-size: 1.1rem;
-  padding: 25px;
-  overflow: auto;
-  padding-top: 10px;
+  padding: 10px 8px 8px 25px;
+  overflow: hidden;
+  animation: mereos-modal-in 0.22s ease-out;
 }
+
+.tab-contents-wrapper {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding-right: 17px;
+  padding-bottom: 16px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(127, 127, 127, 0.55) transparent;
+}
+
+.tab-contents-wrapper::-webkit-scrollbar {
+  width: 8px;
+}
+
+.tab-contents-wrapper::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.tab-contents-wrapper::-webkit-scrollbar-thumb {
+  background-color: rgba(127, 127, 127, 0.55);
+  border-radius: 8px;
+}
+
+.tab-contents-wrapper::-webkit-scrollbar-thumb:hover {
+  background-color: var(--theme-color);
+}
+
+@keyframes mereos-modal-in {
+  from { opacity: 0; transform: translate(-50%, calc(-50% + 12px)) scale(0.98); }
+  to { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .modal-content {
+    animation: none;
+  }
+}
+
 @media (max-width: 1100px) {
   .modal-content {
-    width: 95%; 
-    height: auto; 
-    max-height: 80vh; 
-    font-size: 1rem; 
-    padding: 15px; 
+    height: calc(100vh - 48px);
+    font-size: 1rem;
+    padding: 10px 6px 6px 15px;
+  }
+  .tab-contents-wrapper {
+    padding-right: 9px;
   }
 }
 
 @media (max-width: 480px) {
   .modal-content {
-    width: 100%; 
-    height: auto;
-    max-height: 85vh;
+    width: 100vw;
+    height: 100vh;
+    height: 100dvh;
     font-size: 0.9rem;
-    padding: 10px;
-    border-radius: 0; 
+    padding: 8px 4px 4px 10px;
+    border: none;
+    border-radius: 0;
+  }
+  .tab-contents-wrapper {
+    padding-right: 6px;
   }
 }
 
@@ -440,6 +490,8 @@ body {
 
 .header {
   position: absolute;
+  top: 10px;
+  z-index: 2;
   display: flex;
   align-items: self-start;
   justify-content: space-between;
@@ -950,6 +1002,25 @@ export const systemDiagnosticCss =`.system-diagnostic-test-screen {
   width: 97%;
 }
 
+.system-diagnostic-test-screen .diagnostic-hint {
+  box-sizing: border-box;
+  width: fit-content;
+  max-width: calc(100% - 32px);
+  margin: 8px auto 10px;
+  padding: 8px 14px;
+  border-radius: 8px;
+  border: 1px solid rgba(233, 94, 94, 0.5);
+  background: rgba(233, 94, 94, 0.08);
+  color: #E95E5E;
+  font-size: 14px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.system-diagnostic-test-screen .diagnostic-hint[hidden] {
+  display: none;
+}
+
 .system-diagnostic-test-screen .description {
   font-family: Poppins, sans-serif;
   font-style: var(--font-style);
@@ -992,7 +1063,7 @@ export const systemDiagnosticCss =`.system-diagnostic-test-screen {
 .system-diagnostic-test-screen .container-middle {
   display: flex;
   /* flex-direction: column; */
-  margin: 20px 0;
+  margin: 10px 0;
 }
 
 @media (max-width: 720px) {
@@ -1281,8 +1352,6 @@ font-style:var(--font-style);}
 	}
 }
 
-/* Flat fallback: browsers without CSS nesting / relative colors drop the nested
-   :disabled rules above, making disabled buttons look clickable. */
 .orange-filled-btn:disabled,
 .orange-hollow-btn:disabled {
 	cursor: not-allowed;
@@ -2443,13 +2512,14 @@ export const IdentityVerificationScreenThreeCss = `.ivst-container {
   position: relative;
   width: 100%;
   max-width: 800px;
-  aspect-ratio: 4 / 1;
-  margin: 0 auto;
+  /* Sized by its content: a fixed 4:1 shape got too short on narrower windows and clipped the icon. */
+  min-height: 180px;
+  margin: 24px auto 20px;
   box-sizing: border-box;
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  padding: 8px 16px 20px;
+  padding: 24px 16px 36px;
   text-align: center;
   overflow: hidden;
 }
@@ -2478,9 +2548,10 @@ export const IdentityVerificationScreenThreeCss = `.ivst-container {
   display: flex;
   align-items: center;
   justify-content: center;
+  flex-shrink: 0;
   width: 56px;
   height: 56px;
-  margin-bottom: 12px;
+  margin-bottom: 18px;
   border-radius: 50%;
   color: #E95E5E;
   background: rgba(233, 94, 94, 0.12);
@@ -2497,7 +2568,7 @@ export const IdentityVerificationScreenThreeCss = `.ivst-container {
 }
 
 .ivst-container .ivst-mic-placeholder-text {
-  margin-top: 4px;
+  margin-top: 6px;
   font-family: Poppins, sans-serif;
   font-style: var(--font-style);
   font-size: 13px;
@@ -2511,8 +2582,9 @@ export const IdentityVerificationScreenThreeCss = `.ivst-container {
       height: 150px;
   }
   .ivst-container .ivst-mic-placeholder {
-      aspect-ratio: auto;
-      height: 150px;
+      min-height: 160px;
+      margin: 16px auto;
+      padding: 20px 12px 32px;
   }
   .ivst-container .ivst-mic-placeholder-badge {
       width: 44px;

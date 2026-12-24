@@ -7,8 +7,3 @@ export const createCandidateAssessment = async (data) => {
 	);
 };
 
-export const updateCandidateAssessment = async (data) => {
-	return authenticatedRequest(config => 
-		axios.put('/assessments/candidate_assessment/',data,config),
-	);
-};

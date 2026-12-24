@@ -1,5 +1,5 @@
 import axiosInstance from '../../src/utils/axios';
-import { getRoomSid, getToken, getRecordingSid } from '../../src/services/twilio.services';
+import { getRecordingSid } from '../../src/services/twilio.services';
 
 jest.mock('../../src/utils/axios', () => {
   return {
@@ -18,72 +18,6 @@ describe('Twilio API', () => {
     afterEach(() => {
         jest.clearAllMocks();
         localStorage.removeItem('token');
-    });
-
-    describe('getRoomSid', () => {
-        it('should call axiosInstance.get with correct URL, params, and headers', async () => {
-            const params = { roomName: 'test-room' };
-            const response = { data: 'response' };
-            axiosInstance.get.mockResolvedValue(response);
-
-            const result = await getRoomSid(params);
-
-            expect(axiosInstance.get).toHaveBeenCalledWith('/twilio/create_room/', {
-                headers: { token: 'test-token' },
-                params
-            });
-            expect(result).toEqual(response);
-        });
-
-        it('should handle error correctly', async () => {
-            const params = { roomName: 'test-room' };
-            const errorMessage = 'Network Error';
-            axiosInstance.get.mockRejectedValue(new Error(errorMessage));
-
-            try {
-                await getRoomSid(params);
-            } catch (error) {
-                expect(error.message).toBe(errorMessage);
-            }
-
-            expect(axiosInstance.get).toHaveBeenCalledWith('/twilio/create_room/', {
-                headers: { token: 'test-token' },
-                params
-            });
-        });
-    });
-
-    describe('getToken', () => {
-        it('should call axiosInstance.get with correct URL, params, and headers', async () => {
-            const params = { identity: 'test-user' };
-            const response = { data: 'response' };
-            axiosInstance.get.mockResolvedValue(response);
-
-            const result = await getToken(params);
-
-            expect(axiosInstance.get).toHaveBeenCalledWith('/twilio/get-token/', {
-                headers: { token: 'test-token' },
-                params
-            });
-            expect(result).toEqual(response);
-        });
-
-        it('should handle error correctly', async () => {
-            const params = { identity: 'test-user' };
-            const errorMessage = 'Network Error';
-            axiosInstance.get.mockRejectedValue(new Error(errorMessage));
-
-            try {
-                await getToken(params);
-            } catch (error) {
-                expect(error.message).toBe(errorMessage);
-            }
-
-            expect(axiosInstance.get).toHaveBeenCalledWith('/twilio/get-token/', {
-                headers: { token: 'test-token' },
-                params
-            });
-        });
     });
 
     describe('getRecordingSid', () => {

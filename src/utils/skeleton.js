@@ -158,6 +158,10 @@ export const skeletonCss = `
   height: 42px;
   border-radius: 5px;
 }
+/* Screen already rendered but its images are still loading: keep only the skeleton visible. */
+.pks-pending > :not(.precheck-skeleton) {
+  display: none !important;
+}
 @media (max-width: 720px) {
   .precheck-skeleton .pks-card {
     width: 90%;
@@ -262,25 +266,61 @@ const screenSkeletonHTML = (variant, loadingLabel) => {
 	`;
 };
 
+const WAIT_FOR_IMAGES_TABS = new Set([
+	'ExamPreparation',
+	'IdentityCardRequirement',
+	'runSystemDiagnostics',
+	'SystemRequirements',
+	'BrowserSecurity',
+]);
+const IMAGE_WAIT_TIMEOUT_MS = 4000;
+
+const waitForImages = (container, skeleton) => {
+	const pending = Array.from(container.querySelectorAll('img'))
+		.filter(img => !skeleton.contains(img) && !img.complete);
+	if (!pending.length) return Promise.resolve();
+
+	const loads = pending.map(img => new Promise((resolve) => {
+		img.addEventListener('load', resolve, { once: true });
+		img.addEventListener('error', resolve, { once: true });
+	}));
+	return Promise.race([
+		Promise.all(loads),
+		new Promise(resolve => setTimeout(resolve, IMAGE_WAIT_TIMEOUT_MS)),
+	]);
+};
+
 export const showScreenSkeleton = (container, tabId, loadingLabel = 'Loading') => {
 	const variant = SCREEN_SKELETON_VARIANTS[tabId];
 	if (!container || !variant || container.children.length > 0) return;
 
 	container.insertAdjacentHTML('afterbegin', screenSkeletonHTML(variant, loadingLabel));
 	const skeleton = container.firstElementChild;
+	const waitForScreenImages = WAIT_FOR_IMAGES_TABS.has(tabId);
 
 	const observer = new MutationObserver((mutations) => {
 		const screenRendered = mutations.some(mutation =>
 			Array.from(mutation.addedNodes).some(node => node !== skeleton && node.nodeType === Node.ELEMENT_NODE)
 		);
-		if (screenRendered || !skeleton.isConnected) {
-			observer.disconnect();
+		if (!screenRendered && skeleton.isConnected) return;
+		observer.disconnect();
+
+		if (!screenRendered || !waitForScreenImages) {
 			skeleton.remove();
+			return;
 		}
+
+		if (!skeleton.isConnected) container.prepend(skeleton);
+		container.classList.add('pks-pending');
+		waitForImages(container, skeleton).finally(() => {
+			container.classList.remove('pks-pending');
+			skeleton.remove();
+		});
 	});
 	observer.observe(container, { childList: true });
 };
 
 export const removeScreenSkeleton = (container) => {
+	container?.classList.remove('pks-pending');
 	container?.querySelector(':scope > .precheck-skeleton')?.remove();
 };

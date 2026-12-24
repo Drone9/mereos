@@ -15,9 +15,6 @@ import {
 import { ASSET_URL } from '../utils/constant';
 import { showTab } from '../ExamsPrechecks';
 
-// Each run of the screen gets an id. Results from an older run (the screen re-rendered, e.g.
-// after a reload or session-resume navigation) are ignored, and Continue stays disabled until
-// the latest run has finished all of its checks.
 let activeRunId = 0;
 let initialChecksDone = false;
 
@@ -484,10 +481,14 @@ export const SystemRequirement = async (tab1Content) => {
 			setElementStatus('cpu', { success: cpuGreen, failure: cpuRed }, true);
 		}
 
+		let releaseUploadTest;
+		const downloadTestDone = new Promise(resolve => { releaseUploadTest = resolve; });
+
 		if (verifyUploadSpeed) {
 			console.log('[mereos] Running upload speed check, minimum Mbps:', profileSettings?.upload_speed);
 			promises.push(
-				getNetworkUploadSpeed()
+				downloadTestDone
+					.then(() => (isStale() ? false : getNetworkUploadSpeed()))
 					.then(network => {
 						if (isStale()) return false;
 						console.log('[mereos] Upload speed result:', network, 'minimum:', profileSettings?.upload_speed);
@@ -512,7 +513,7 @@ export const SystemRequirement = async (tab1Content) => {
 		if (verifyDownloadSpeed) {
 			console.log('[mereos] Running download speed check, minimum Mbps:', profileSettings?.download_speed);
 			promises.push(
-				getNetworkDownloadSpeed()
+				getNetworkDownloadSpeed({ minMbps: profileSettings?.download_speed })
 					.then(network => {
 						if (isStale()) return false;
 						console.log('[mereos] Download speed result:', network, 'minimum:', profileSettings?.download_speed);
@@ -529,11 +530,13 @@ export const SystemRequirement = async (tab1Content) => {
 						setElementStatus('download_speed', { success: downloadSpeedGreen, failure: downloadSpeedRed }, false);
 						registerEvent({ notify: false, eventName: 'download_speed_insufficient', eventValue: 'speed_test_failed' });
 						return false;
-					}),
+					})
+					.finally(() => releaseUploadTest()),
 			);
 		} else {
 			console.log('[mereos] Download speed check skipped (not enabled in profile)');
 			setElementStatus('download_speed', { success: downloadSpeedGreen, failure: downloadSpeedRed }, true);
+			releaseUploadTest();
 		}
 
 		await Promise.all(promises);
@@ -545,8 +548,6 @@ export const SystemRequirement = async (tab1Content) => {
 
 	} catch (error) {
 		if (isStale()) return;
-		// A check threw outside its own catch: let the candidate retry instead of leaving
-		// the screen stuck with no enabled button.
 		initialChecksDone = true;
 		updateContinueButtonState();
 		updateRefreshButtonVisibility();

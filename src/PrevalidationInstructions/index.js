@@ -26,6 +26,10 @@ export const PrevalidationInstructions = async (tabContent) => {
 		let selectedMicrophoneId = null;
 		let selectedCameraId = null;
 		let permissionDenied = false;
+		// Why the camera/microphone could not be opened: 'permission' | 'not_found' | 'in_use'.
+		let mediaErrorType = null;
+		let isRetryingMedia = false;
+		let permissionStatuses = [];
 		let videoConstraints = {
 			width: 640,
 			height: 480,
@@ -152,6 +156,18 @@ export const PrevalidationInstructions = async (tabContent) => {
 			}
 		};
 
+		const showNoCameraPlaceholder = () => {
+			if (!shouldShowVideo) return;
+			const videoContainer = window.mereos.shadowRoot?.getElementById('videoContainer');
+			if (!videoContainer) return;
+			const isDarkTheme = themeColor?.mode === 'dark';
+			const cameraIcon = isDarkTheme ? `${ASSET_URL}/no-camera-white.svg` : `${ASSET_URL}/no-camera.svg`;
+			videoContainer.innerHTML = `
+				<img src="${cameraIcon}" class="pvi-broken-camera" alt="broken-camera"
+					style="display: block; width: 300px; height: 300px; opacity: 0.5; margin: auto;">
+			`;
+		};
+
 		const setWebcamLoading = (loading) => {
 			isWebcamLoading = loading;
 
@@ -208,16 +224,59 @@ export const PrevalidationInstructions = async (tabContent) => {
 			updateCheckButtonState();
 		};
 
-		/**
-		 * Enables / disables the check button based on current lighting AND
-		 * permission state (mirrors the React disabled logic).
-		 */
+		const getMediaErrorMessage = () => {
+			if (mediaErrorType === 'not_found') return i18next.t('camera_or_microphone_not_found');
+			if (mediaErrorType === 'in_use') return i18next.t('camera_or_microphone_in_use');
+			if (isAudioEnabled && shouldShowVideo) return i18next.t('enable_camera_microphone_permissions');
+			if (isAudioEnabled) return i18next.t('enable_microphone_permissions');
+			if (shouldShowVideo) return i18next.t('enable_camera_permissions');
+			return '';
+		};
+
+		// When the camera/microphone failed, Check Devices can't work: offer Refresh in its place.
+		const updateRefreshButton = () => {
+			const refreshButton = window.mereos.shadowRoot?.getElementById('media-refresh-btn');
+			const checkButton   = window.mereos.shadowRoot?.getElementById('check-btn');
+			const continueButton = window.mereos.shadowRoot?.getElementById('continue-btn');
+			if (!refreshButton) return;
+
+			const showRefresh = permissionDenied && !isCheckingMedia;
+			refreshButton.style.display = showRefresh ? 'block' : 'none';
+			refreshButton.disabled = isRetryingMedia || isWebcamLoading;
+			refreshButton.innerHTML = `${isRetryingMedia ? '<span class="button-spinner" aria-hidden="true"></span>' : ''}${i18next.t('refresh')}`;
+			if (showRefresh) {
+				if (checkButton) checkButton.style.display = 'none';
+				if (continueButton) continueButton.style.display = 'none';
+			} else if (checkButton && continueButton?.style.display !== 'block') {
+				checkButton.style.display = 'block';
+			}
+		};
+
+		const retryMediaDevices = async () => {
+			if (isRetryingMedia) return;
+			isRetryingMedia = true;
+			updateRefreshButton();
+			try {
+				// Device names/ids are hidden until permission is granted, so list them again.
+				await loadDeviceLists();
+				await startWebcam();
+				if (!permissionDenied) {
+					registerEvent({ notify: false, eventName: 'media_devices_retry_success' });
+					resetMediaCheckUI();
+				}
+			} finally {
+				isRetryingMedia = false;
+				updateRefreshButton();
+			}
+		};
+
 		const updateCheckButtonState = () => {
 			const checkButton = window.mereos.shadowRoot?.getElementById('check-btn');
 			if (!checkButton) return;
 
 			const isLightingPoor = lightingStatus === 'dark' || lightingStatus === 'bright';
 			const shouldDisable  = permissionDenied || isLightingPoor || isWebcamLoading;
+			updateRefreshButton();
 
 			checkButton.disabled        = shouldDisable;
 			checkButton.style.opacity   = shouldDisable ? '0.5' : '1';
@@ -346,16 +405,7 @@ export const PrevalidationInstructions = async (tabContent) => {
 					continueButton.style.opacity   = '0.5';
 					continueButton.style.cursor    = 'not-allowed';
                     
-					let permissionMessage = '';
-					if (isAudioEnabled && shouldShowVideo) {
-						permissionMessage = i18next.t('enable_camera_microphone_permissions');
-					} else if (isAudioEnabled) {
-						permissionMessage = i18next.t('enable_microphone_permissions');
-					} else if (shouldShowVideo) {
-						permissionMessage = i18next.t('enable_camera_permissions');
-					}
-                    
-					messageElement.textContent = permissionMessage;
+					messageElement.textContent = getMediaErrorMessage();
 					messageElement.style.color = '#ff4444';
 				} else {
 					continueButton.disabled        = false;
@@ -397,9 +447,6 @@ export const PrevalidationInstructions = async (tabContent) => {
 				includeSystemStep = needsAiModel() && !window.mereos.net;
 				setCheckPhase(includeSystemStep ? 'ai_loading' : 'media_checking');
 
-				// Same order as dashboard-candidate: load the AI model first, then run the device and
-				// connection checks, so the model download and WebGL warm-up don't compete with the
-				// upload speed test. A failed load is retried once.
 				if (needsAiModel()) {
 					try {
 						await loadAiModel().catch(() => loadAiModel());
@@ -579,8 +626,16 @@ export const PrevalidationInstructions = async (tabContent) => {
 					<button id="continue-btn" class="orange-filled-btn" style="padding: 9px 32px; display: none;">
 						${i18next.t('continue')}
 					</button>
+					<button id="media-refresh-btn" class="orange-hollow-btn" style="padding: 9px 32px; display: none;">
+						${i18next.t('refresh')}
+					</button>
 				</div>
 			`;
+
+			window.mereos.shadowRoot.getElementById('media-refresh-btn')?.addEventListener('click', (e) => {
+				e.preventDefault();
+				retryMediaDevices();
+			});
         
 			const checkButton = window.mereos.shadowRoot.getElementById('check-btn');
 			if (checkButton) {
@@ -673,11 +728,11 @@ export const PrevalidationInstructions = async (tabContent) => {
 						track.addEventListener('ended', () => {
 							logger.warn(`${track.kind} track ended - permission may have been revoked`);
 							permissionDenied = true;
+							mediaErrorType = 'permission';
 							stopLightingCheck();
+							if (track.kind === 'video') showNoCameraPlaceholder();
 							const checkButton = window.mereos.shadowRoot.getElementById('check-btn');
 							if (checkButton) checkButton.disabled = true;
-							const messageElement = window.mereos.shadowRoot.getElementById('message');
-							if (messageElement) messageElement.textContent = i18next.t('enable_camera_permissions');
 							updateUI();	
 						});
 					});
@@ -714,6 +769,7 @@ export const PrevalidationInstructions = async (tabContent) => {
 				}
                 
 				permissionDenied = false;
+				mediaErrorType = null;
 				currentCaptureMode = 'done';
 				updateUI();
 			} catch (error) {
@@ -721,16 +777,22 @@ export const PrevalidationInstructions = async (tabContent) => {
 				setWebcamLoading(false);
 				stopLightingCheck();
                 
-				if (error.name === 'NotAllowedError' || error.name === 'PermissionDeniedError') {
-					permissionDenied = true;
+				permissionDenied = true;
+				if (error.name === 'NotAllowedError' || error.name === 'PermissionDeniedError' || error.name === 'SecurityError') {
+					mediaErrorType = 'permission';
 					logger.error('Camera/Microphone permission denied');
-				} else if (error.name === 'NotFoundError') {
+				} else if (error.name === 'NotFoundError' || error.name === 'DevicesNotFoundError' || error.name === 'OverconstrainedError') {
+					mediaErrorType = 'not_found';
 					logger.error('Camera/Microphone not found');
-					permissionDenied = true;
+				} else if (error.name === 'NotReadableError' || error.name === 'TrackStartError' || error.name === 'AbortError') {
+					mediaErrorType = 'in_use';
+					logger.error('Camera/Microphone in use or failed to start');
 				} else {
+					mediaErrorType = 'in_use';
 					logger.error('Other webcam error:', error.message);
-					permissionDenied = true;
 				}
+				showNoCameraPlaceholder();
+				registerEvent({ notify: false, eventName: `media_device_error_${mediaErrorType}` });
 				const checkButton = window.mereos.shadowRoot.getElementById('check-btn');
 				if (checkButton) checkButton.disabled = true;
 				sentryExceptioMessage(error, { type: 'error', message: error.name });
@@ -756,6 +818,7 @@ export const PrevalidationInstructions = async (tabContent) => {
         
 			const checkButton = window.mereos.shadowRoot.getElementById('check-btn');
 			if (checkButton) checkButton.textContent = i18next.t('check_camera_mic');
+			updateRefreshButton();
 
 			const instructionTexts = window.mereos.shadowRoot.querySelectorAll('.pvi-instruction-txt');
 			instructionTexts.forEach((element, index) => {
@@ -776,15 +839,7 @@ export const PrevalidationInstructions = async (tabContent) => {
 					messageElement.textContent = i18next.t('media_check_success');
 					messageElement.style.color = '';
 				} else if (permissionDenied) {
-					let permissionMessage = '';
-					if (isAudioEnabled && shouldShowVideo) {
-						permissionMessage = i18next.t('enable_camera_microphone_permissions');
-					} else if (isAudioEnabled) {
-						permissionMessage = i18next.t('enable_microphone_permissions');
-					} else if (shouldShowVideo) {
-						permissionMessage = i18next.t('enable_camera_permissions');
-					}
-					messageElement.textContent = permissionMessage;
+					messageElement.textContent = getMediaErrorMessage();
 					messageElement.style.color = '#ff4444';
 				} else {
 					let selectMessage = '';
@@ -829,20 +884,47 @@ export const PrevalidationInstructions = async (tabContent) => {
 			}
 		};
 
-		const init = async () => {
+		const loadDeviceLists = async () => {
 			if (shouldShowVideo) {
-				cameras = await getMultipleCameraDevices();
+				cameras = await getMultipleCameraDevices().catch(() => []);
 				cameras = cameras?.map(camera => ({ id: camera.deviceId, name: camera.label, ...camera }));
-				localStorage.setItem('deviceId', cameras?.length ? cameras[0].id : null);
-				selectedCameraId = cameras?.length ? cameras[0].id : null;
+				// Keep the candidate's choice if that device still exists.
+				if (!cameras?.some(camera => camera.id === selectedCameraId)) {
+					selectedCameraId = cameras?.length ? cameras[0].id : null;
+				}
+				localStorage.setItem('deviceId', selectedCameraId);
 			}
 
 			if (isAudioEnabled) {
-				microphones = await checkForMultipleMicrophones();
+				microphones = await checkForMultipleMicrophones().catch(() => []);
 				microphones = microphones?.map(microphone => ({ id: microphone.deviceId, name: microphone.label, ...microphone }));
-				localStorage.setItem('microphoneID', microphones?.length ? microphones[0].id : null);
-				selectedMicrophoneId = microphones?.length ? microphones[0].id : null;
+				if (!microphones?.some(microphone => microphone.id === selectedMicrophoneId)) {
+					selectedMicrophoneId = microphones?.length ? microphones[0].id : null;
+				}
+				localStorage.setItem('microphoneID', selectedMicrophoneId);
 			}
+		};
+
+		// Retry by itself as soon as the candidate grants camera/microphone access in the browser.
+		const watchPermissionChanges = async () => {
+			if (!navigator.permissions?.query) return;
+			const names = [shouldShowVideo && 'camera', isAudioEnabled && 'microphone'].filter(Boolean);
+			for (const name of names) {
+				try {
+					const status = await navigator.permissions.query({ name });
+					const onChange = () => {
+						if (status.state === 'granted' && permissionDenied && tabContent?.classList?.contains('active')) {
+							retryMediaDevices();
+						}
+					};
+					status.addEventListener('change', onChange);
+					permissionStatuses.push({ status, onChange });
+				} catch (_error) { /* permission name not supported (e.g. Firefox) */ }
+			}
+		};
+
+		const init = async () => {
+			await loadDeviceLists();
 
 			createUIElements();
 
@@ -851,6 +933,7 @@ export const PrevalidationInstructions = async (tabContent) => {
 			}
             
 			updateUI();
+			watchPermissionChanges();
 		};
 		
 		window.mereos.cleanupPrevalidationTimers = () => {
@@ -858,6 +941,8 @@ export const PrevalidationInstructions = async (tabContent) => {
 				clearInterval(lightingIntervalId);
 				lightingIntervalId = null;
 			}
+			permissionStatuses.forEach(({ status, onChange }) => status.removeEventListener('change', onChange));
+			permissionStatuses = [];
 		};
 
 		init();

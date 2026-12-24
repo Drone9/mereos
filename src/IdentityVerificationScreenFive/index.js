@@ -32,8 +32,6 @@ export const IdentityVerificationScreenFive = async (tabContent) => {
 	}
 	window.mereos.isScreenShare=true;
 
-	// Every opening renders into the same tab. A previous opening's listeners must not touch it:
-	// they would replace the current message and bind Reshare to their outdated state.
 	const openingId = ++latestOpeningId;
 	if (currentLanguageHandler) {
 		i18next.off('languageChanged', currentLanguageHandler);

@@ -1,5 +1,5 @@
 import i18next from 'i18next';
-import { addSectionSessionRecord, cleanupZendeskWidget, convertDataIntoParse, getAuthenticationToken, getPrecheckCompletionFailure, getSecureFeatures, getVideoIdForStep, handlePreChecksRedirection, initializeI18next, loadNotyfCss, loadZendeskWidget, logger, normalizeLanguage, registerEvent, resetSessionAttemptFlags, sentryExceptioMessage, setChatOpenState, showToast, switchLanguageWithTransition, updatePersistData, updateThemeColor } from '../utils/functions';
+import { addSectionSessionRecord, cleanupZendeskWidget, convertDataIntoParse, ensureMereosGlobal, getAuthenticationToken, getPrecheckCompletionFailure, getSecureFeatures, getVideoIdForStep, handlePreChecksRedirection, initializeI18next, loadNotyfCss, loadZendeskWidget, logger, normalizeLanguage, registerEvent, resetSessionAttemptFlags, sentryExceptioMessage, setChatOpenState, showToast, switchLanguageWithTransition, updatePersistData, updateThemeColor } from '../utils/functions';
 import { browserSecurityCss, examPreprationCss,identityCardCss,identityStepsCss,IdentityVerificationScreenFiveCss,IdentityVerificationScreenFourCss,IdentityVerificationScreenOneCss,IdentityVerificationScreenThreeCss,IdentityVerificationScreenTwoCss,  MobileProctoringCss,  modalCss, preValidationCss, spinner, startRecordingCSS, systemDiagnosticCss, systemRequirementCss } from '../utils/styles';
 import { ASSET_URL, SYSTEM_REQUIREMENT_STEP, examPreparationSteps, languages, systemDiagnosticSteps, preChecksSteps, BROWSER_SECURTIY_STEP, prechecksIncompleteError, tokenExpiredError } from '../utils/constant';
 import { IdentityCardRequirement } from '../IdentityCardRequirement';
@@ -119,7 +119,7 @@ export const initShadowDOM = () => {
 		modal.appendChild(modalContent);
 		window.mereos.shadowRoot.appendChild(modal);
 
-		window.mereos = window.mereos || {};
+		ensureMereosGlobal();
 		window.mereos.dom = {
 			libraryDOM,
 			modal,
@@ -707,8 +707,6 @@ const openModal = async (callback) => {
 	}
 };
 
-// How many times in a row closeModal() sent the candidate back to an unfinished step. A screen
-// that keeps finishing without setting its flag must end in an error, not an endless loop.
 let precheckReturnAttempts = 0;
 const MAX_PRECHECK_RETURN_ATTEMPTS = 3;
 
@@ -736,9 +734,6 @@ const reportPrecheckFailure = (failure) => {
 	}
 };
 
-// Pre-checks can't finish: never report success. Unfinished screens send the candidate back to
-// the first one; a missing token or secure profile (or a screen that keeps failing) is fatal,
-// so the window closes and the integrator gets an explicit error instead of 50001.
 const failPrechecks = (failure) => {
 	window.mereos.precheckCompleted = false;
 
@@ -765,16 +760,12 @@ function closeModal() {
 		return;
 	}
 
-	// Mid-session the window is only reopened to reconnect a device or reshare the screen;
-	// there is no pre-check result to report.
 	if (window.mereos.sessionActive) {
 		window.mereos.precheckCompleted = true;
 		hideModal();
 		return;
 	}
 
-	// Success has to be proven, not assumed: this is also reached when showTab skips screens
-	// because the secure profile is missing, so check the token, profile and step flags.
 	const failure = getPrecheckCompletionFailure();
 	if (failure) {
 		failPrechecks(failure);
@@ -1028,9 +1019,6 @@ const clearTokenCheckInterval = () => {
 	}
 };
 
-// Watches the token only while the pre-checks window is open. Losing it (401, failed init,
-// another tab) used to close the window through closeModal() and report 50001; it is now
-// reported as an expired token and the window closes without success.
 function checkToken() {
 	try {
 		if (!window.mereos?.dom || window.mereos.sessionActive) return;
@@ -1068,7 +1056,7 @@ function stopTokenCheck() {
 }
 
 const startTokenCheck = () => {
-	window.mereos = window.mereos || {};
+	ensureMereosGlobal();
 
 	clearTokenCheckInterval();
 

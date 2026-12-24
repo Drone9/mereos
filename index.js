@@ -1,13 +1,4 @@
-/** @license mereos v1.0.0
- * mereos.min.js
- *
- * Copyright (c) DT Education and its affiliates.
- *
- * This source code is licensed under the MIT license found in the
- * LICENSE file in the root directory of this source tree.
-*/
-window.mereos = window.mereos || {};
-import { addSectionSessionRecord, convertDataIntoParse, detectBrowser, detectBrowserActions, findConfigs, getIncompletePrecheckSteps, getSecureFeatures, isSecureProfileLoaded, getTimeInSeconds, handleBackendError, hideZendeskWidget, isMobileDevice, registerEvent, releaseAllMediaStreams, resetSessionAttemptFlags, sentryExceptioMessage, showToast, updatePersistData } from './src/utils/functions';
+import { addSectionSessionRecord, convertDataIntoParse, detectBrowser, detectBrowserActions, ensureMereosGlobal, findConfigs, getIncompletePrecheckSteps, getSecureFeatures, isSecureProfileLoaded, getTimeInSeconds, handleBackendError, hideZendeskWidget, isMobileDevice, registerEvent, releaseAllMediaStreams, resetSessionAttemptFlags, sentryExceptioMessage, showToast, updatePersistData } from './src/utils/functions';
 import { destroyPrechecksUi, initShadowDOM, openModal, startSession } from './src/ExamsPrechecks';
 import { getRoomToken } from './src/services/twilio.services';
 import { createCandidate } from './src/services/candidate.services';
@@ -22,6 +13,8 @@ import { acquireAssessmentTabLock, assessmentTabBlockedError, ensureAssessmentTa
 import * as Sentry from '@sentry/browser';
 import { disposeAiModel } from './src/utils/aiModel';
 import { exitSessionFullscreen, isFullscreenActive, requestSessionFullscreen } from './src/utils/fullscreen';
+
+ensureMereosGlobal();
 
 initSentry('production');
 
@@ -190,8 +183,6 @@ async function init(token, candidateData, profileId, assessmentData, schoolTheme
 			localStorage.setItem('secureFeatures', JSON.stringify(candidateAssessmentResp?.data?.profile));
 		}
 
-		// Without a profile nothing can be checked or recorded, so init must not report success
-		// (start_prechecks would otherwise skip every screen).
 		if (!isSecureProfileLoaded()) {
 			localStorage.removeItem('secureFeatures');
 			sentryExceptioMessage(new Error('secure_profile_missing'), {
@@ -367,25 +358,12 @@ async function stop_prechecks(callback) {
 	}
 }
 
-/**
- * Starts the proctored exam session and notifies the LMS via callback.
- *
- * Flow:
- * 1. Store LMS callback → detectBrowserActions (navigation violations on active session)
- * 2. Validate token and prechecks
- * 3. If Twilio room already connected → success callback only
- * 4. Reset stale recordingStart flag from a prior failed attempt
- * 5. Preserve quizStartTime; on session_resume reuse stored Twilio tokens
- * 6. await startRecording() — final success/error callback fires inside that function
- */
 async function start_session(callback) {
 	const invokeCallback = (payload) => {
 		const cb = window.mereos.startRecordingCallBack || callback;
 		safeInvokeCallback(cb, payload);
 	};
 
-	// force_full_screen: enter full screen right away instead of showing the modal first.
-	// Browsers only allow this during the candidate's click, so it must run before any await.
 	let autoFullscreenRequested = false;
 	let wasFullscreen = false;
 	let startRecordingReached = false;
@@ -418,8 +396,6 @@ async function start_session(callback) {
 			return invokeCallback(secureProfileMissingError);
 		}
 
-		// Independent of the precheck_completed callback: every pre-check the profile requires
-		// must have been completed in this browser before a session can start.
 		const incompletePrechecks = getIncompletePrecheckSteps();
 		if (incompletePrechecks.length > 0) {
 			window.mereos.precheckCompleted = false;
@@ -462,10 +438,6 @@ async function start_session(callback) {
 			return;
 		}
 
-		/*
-		 * recordingStart can remain true after a failed/interrupted attempt while roomInstance
-		 * is null. Reset so the flow below can run again instead of exiting silently.
-		 */
 		if (window.mereos.recordingStart) {
 			window.mereos.recordingStart = false;
 		}
@@ -490,10 +462,6 @@ async function start_session(callback) {
 		if (secureFeatures?.entities?.length > 0) {
 			const mobileRoomSessionId = v4();
 			const newRoomSessionId = v4();
-			/*
-			 * On session_resume only: reuse Twilio tokens from localStorage instead of new rooms.
-			 * Fresh starts always fetch new tokens below.
-			 */
 			const canReuseMobileToken = sessionSetting === 'session_resume' && previousSessionData.mobileTwilioToken;
 			const canReuseTwilioToken = sessionSetting === 'session_resume' && previousSessionData.twilioToken;
 
@@ -599,10 +567,6 @@ async function start_session(callback) {
 				}
 			}
 
-			/*
-			 * Await so errors propagate here and invokeCallback runs in the catch below.
-			 * Success/error callbacks for recording also fire inside startRecording.
-			 */
 			// From here on, startRecording owns full screen (and exits it on a failed start).
 			startRecordingReached = true;
 			await startRecording();
@@ -641,8 +605,6 @@ async function start_session(callback) {
 			code: 40004
 		});
 	} finally {
-		// The session was refused before recording began (token, pre-checks, room creation...):
-		// don't leave the candidate stuck in full screen we entered for them.
 		if (autoFullscreenRequested && !startRecordingReached && !wasFullscreen && !window.mereos?.sessionActive) {
 			exitSessionFullscreen();
 		}
@@ -715,8 +677,6 @@ async function stop_session(callback) {
 				code: 40016
 			});
 		} catch (reportingError) {
-			// Swallow -- reporting failing must never be the reason the callback below doesn't
-			// fire.
 		}
 		respond({
 			type: 'error',

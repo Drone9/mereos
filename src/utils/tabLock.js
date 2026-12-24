@@ -298,9 +298,6 @@ export const acquireAssessmentTabLock = () => {
 	return true;
 };
 
-export const isAssessmentTabBlocked = () => state.status === 'blocked';
-
-
 export const ensureAssessmentTabLock = () =>
 	state.status === 'owner' || acquireAssessmentTabLock();
 

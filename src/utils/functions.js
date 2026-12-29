@@ -162,22 +162,6 @@ export const resetSessionData = () => {
 	}
 };
 
-export const forceClosureIncident = (
-	browserEvents = [],
-	profile
-) => {
-	const browserIncidentlevel = findBrowserIncidentLevel(browserEvents, profile);
-	if (
-		browserIncidentlevel === 'high') {
-		return 'high';
-	} else if (
-		browserIncidentlevel === 'medium') {
-		return 'medium';
-	} else {
-		return 'low';
-	}
-};
-
 export const findIncidentLevel = (aiEvents = [], browserEvents = [], profile) => {
 	const settingLevel = profile?.settings?.proctoring_behavior?.name;
 	const aiIncidentlevel = findAIIncidentLevel(aiEvents, settingLevel);
@@ -380,8 +364,6 @@ export const findBrowserIncidentLevel = (browserEvents = [], settingLevel) => {
 
 const INCIDENT_LEVEL_RANK = { low: 1, medium: 2, high: 3 };
 
-// Re-save the session record (which looks up every recording SID) only when the incident level
-// rises to medium or high, not on every event while it stays there.
 const isIncidentEscalation = (nextLevel, savedLevel) => {
 	const next = INCIDENT_LEVEL_RANK[nextLevel] || 0;
 	return next >= INCIDENT_LEVEL_RANK.medium && next > (INCIDENT_LEVEL_RANK[savedLevel] || 0);
@@ -452,19 +434,33 @@ export const checkCamera = () => {
 	});
 };
 
-export const getLocation = () => {
-	return new Promise((resolve, _reject) => {
-		let startPos;
-		const geoSuccess = (position) => {
-			startPos = position;
-			const { latitude, longitude } = startPos.coords;
-			resolve({ latitude, longitude });
-		};
-		const geoError = (_error) => {
-			resolve(false);
-		};
-		navigator.geolocation.getCurrentPosition(geoSuccess, geoError);
-	});
+let lastLocationError = null;
+export const getLastLocationError = () => lastLocationError;
+
+const requestPosition = (options) => new Promise((resolve, reject) => {
+	navigator.geolocation.getCurrentPosition(resolve, reject, options);
+});
+
+export const getLocation = async () => {
+	if (!navigator.geolocation) {
+		lastLocationError = 'unsupported';
+		return false;
+	}
+	try {
+		// No timeout used to mean a lookup could hang forever; a recent position is good enough.
+		const position = await requestPosition({ enableHighAccuracy: false, timeout: 10000, maximumAge: 60000 })
+			.catch((error) => {
+				if (error?.code === 1) throw error; // PERMISSION_DENIED: retrying cannot help
+				// POSITION_UNAVAILABLE / TIMEOUT: accept any cached position before giving up.
+				return requestPosition({ enableHighAccuracy: false, timeout: 15000, maximumAge: Infinity });
+			});
+		const { latitude, longitude } = position.coords;
+		lastLocationError = null;
+		return { latitude, longitude };
+	} catch (error) {
+		lastLocationError = error?.code === 1 ? 'denied' : error?.code === 3 ? 'timeout' : 'unavailable';
+		return false;
+	}
 };
 
 export const getMultipleCameraDevices = () => {
@@ -725,7 +721,7 @@ const activeMediaTracks = new Set();
 
 const registerManagedMediaStreamTrack = (track) => {
 	if (!track || typeof track.stop !== 'function') return;
-	const mereos = window.mereos || (window.mereos = {});
+	const mereos = ensureMereosGlobal();
 	if (!mereos.managedMediaStreamTracks) {
 		mereos.managedMediaStreamTracks = new Set();
 	}
@@ -762,7 +758,7 @@ const installActiveMediaTrackRegistry = () => {
 		registerActiveTracks(stream);
 		registerAcquiredMediaStream(stream);
 		stream?.getTracks?.().forEach((track) => {
-			const mereos = window.mereos || (window.mereos = {});
+			const mereos = ensureMereosGlobal();
 			if (!mereos.allSessionMediaStreamTracks) {
 				mereos.allSessionMediaStreamTracks = new Set();
 			}
@@ -783,9 +779,6 @@ const installActiveMediaTrackRegistry = () => {
 			Promise.resolve(nativeGetDisplayMedia(constraints)).then(captureStream);
 	}
 
-	// Twilio publishes a clone of each local track (MediaTrackSender.clone), and a clone keeps the
-	// camera/mic in use even after the original is stopped. Track clones of our own tracks so the
-	// teardown stops them too; clones of the host page's own tracks are left alone.
 	const trackPrototype = typeof MediaStreamTrack !== 'undefined' ? MediaStreamTrack.prototype : null;
 	if (trackPrototype && typeof trackPrototype.clone === 'function') {
 		const nativeClone = trackPrototype.clone;
@@ -849,7 +842,7 @@ const forceStopMediaStreamTrack = (track) => {
 
 export const registerAcquiredMediaStream = (stream) => {
 	if (!stream) return;
-	const mereos = window.mereos || (window.mereos = {});
+	const mereos = ensureMereosGlobal();
 	if (!mereos.acquiredMediaStreams) {
 		mereos.acquiredMediaStreams = new Set();
 	}
@@ -858,7 +851,7 @@ export const registerAcquiredMediaStream = (stream) => {
 
 export const registerManagedLocalTrack = (track) => {
 	if (!track) return;
-	const mereos = window.mereos || (window.mereos = {});
+	const mereos = ensureMereosGlobal();
 	if (!mereos.managedLocalTracks) {
 		mereos.managedLocalTracks = new Set();
 	}
@@ -868,7 +861,7 @@ export const registerManagedLocalTrack = (track) => {
 
 export const registerTwilioRoom = (room) => {
 	if (!room) return;
-	const mereos = window.mereos || (window.mereos = {});
+	const mereos = ensureMereosGlobal();
 	if (!mereos.allTwilioRooms) {
 		mereos.allTwilioRooms = new Set();
 	}
@@ -1156,10 +1149,6 @@ export const stopRoomMediaAndDisconnect = async (room) => {
 	window.mereos?.allTwilioRooms?.delete(room);
 };
 
-export const forceReleaseSessionMedia = async () => {
-	await releaseAllMediaStreams({ force: true });
-};
-
 export const releaseAllMediaStreams = async (options = {}) => {
 	if (releasingMediaStreams) {
 		await releasingMediaStreams;
@@ -1169,11 +1158,9 @@ export const releaseAllMediaStreams = async (options = {}) => {
 		releasingMediaStreams = null;
 	}
 
-	const mereos = window.mereos || (window.mereos = {});
+	const mereos = ensureMereosGlobal();
 	mereos.isReleasingMedia = true;
 
-	// keepScreenShare: release camera/mic/rooms but leave the candidate's shared screen running,
-	// so a failed session start can be retried without asking them to share again.
 	const keptScreenStream = options.keepScreenShare
 		&& mereos.newStream?.getTracks?.().some((track) => track.readyState === 'live')
 		? mereos.newStream
@@ -1308,8 +1295,6 @@ export const releaseAllMediaStreams = async (options = {}) => {
 	}
 };
 
-// An element with id="mereos" on the page (e.g. added by the Mereos extension) makes window.mereos
-// resolve to that element, so replace it with the library's own object.
 export const ensureMereosGlobal = () => {
 	if (!window.mereos || window.mereos instanceof Node) {
 		window.mereos = {};
@@ -1491,8 +1476,6 @@ export const shareScreenFromContent = () => {
 					onLost: () => {
 						registerEvent({ notify: false, eventName: 'screen_share_display_disconnected', eventType: 'error' });
 						track.stop();
-						// stop() doesn't fire 'ended'; dispatch it so every listener runs the normal
-						// "screen share stopped" flow (callback 40012 + reshare modal).
 						track.dispatchEvent(new Event('ended'));
 					}
 				});
@@ -1527,8 +1510,6 @@ export const getSecureFeatures = () => {
 // An empty entities list is a real profile with nothing to check; a missing profile is not.
 export const isSecureProfileLoaded = () => Array.isArray(getSecureFeatures()?.entities);
 
-// Each pre-check screen, the profile features that make it required, and the preChecksSteps
-// flag that screen sets when the candidate completes it (same mapping as showTab).
 const PRECHECK_REQUIREMENTS = [
 	{ tab: 'ExamPreparation', flag: 'examPreparation', features: examPreparationSteps },
 	{ tab: 'IdentityCardRequirement', flag: 'identityConfirmation', features: ['verify_id'] },
@@ -1553,9 +1534,6 @@ export const getIncompletePrecheckSteps = () => {
 	);
 };
 
-// Why pre-checks can't be reported as completed, or null when they really are. Success
-// (50001) must only ever be sent when this returns null: an error or fallback path (missing
-// token, missing profile, skipped screens) must never count as completion.
 export const getPrecheckCompletionFailure = () => {
 	if (!getAuthenticationToken()) return tokenExpiredError;
 	if (!isSecureProfileLoaded()) return secureProfileMissingError;
@@ -1914,14 +1892,6 @@ export const lockBrowserFromContent = async (entities) => {
 					break;
 				}
 
-				// case 'force_full_screen': {
-				// 	const fullScreen = await forceFullScreen();
-				// 	if (fullScreen) {
-				// 		result = { ...result, [entity.name]: true };
-				// 	}
-				// 	break;
-				// }
-
 				default:
 					// Do nothing for unknown keys
 					break;
@@ -2037,8 +2007,6 @@ export const enableTextHighlighting = () => {
 	}
 };
 
-//* ***************** DefaultEvent Callback *********************/
-// One stable handler reference
 const handleDefaultEvent = (e) => {
 	e.preventDefault();
 	e.stopPropagation();
@@ -2047,7 +2015,7 @@ const handleDefaultEvent = (e) => {
 export const preventRightClick = () => {
 	if (typeof window === 'undefined') return false;
 
-	window.mereos = window.mereos || {};
+	ensureMereosGlobal();
 
 	if (!window.mereos.rightClickDisabled) {
 		document.addEventListener('contextmenu', handleDefaultEvent);
@@ -2172,12 +2140,6 @@ export const enableCopyPasteCut = () => {
 	}
 
 	originalClipboard = {};
-};
-
-export const preventPreClosure = () => {
-	return new Promise((resolve, _reject) => {
-		resolve(true);
-	});
 };
 
 export const detectDualDisplay = () => {
@@ -2379,21 +2341,6 @@ export const stopPrinting = () => {
 };
 
 
-export const exitFullScreen = () => {
-	try {
-		// Attempt to exit fullscreen based on the browser
-		if (document.exitFullscreen) {
-			document.exitFullscreen();
-		} else if (document.webkitExitFullscreen) { /* Safari */
-			document.webkitExitFullscreen();
-		} else if (document.msExitFullscreen) { /* IE11 */
-			document.msExitFullscreen();
-		}
-	} catch (error) {
-		logger.error('An error occurred while attempting to exit fullscreen:', error);
-	}
-};
-
 // ************* Detect Page Refresh ***************** //
 export const detectPageRefreshCallback = (e) => {
 	if (!localStorage.getItem('mereosToken')) {
@@ -2416,14 +2363,6 @@ export const detectPageRefreshCallback = (e) => {
 				screenSharing: false
 			});
 		}
-
-		// if (window.mereos?.startRecordingCallBack) {
-		// 	window.mereos.startRecordingCallBack({
-		// 		type: 'error',
-		// 		message: 'candidate_left_the_page',
-		// 		code: 40026
-		// 	});
-		// }
 
 		registerEvent({
 			eventType: 'error',
@@ -2494,34 +2433,6 @@ export const unlockBrowserFromContent = () => {
 	window.alert = function () { };
 };
 
-export const getPreviousRoute = (currentRoute, navHistory, hasFeature) => {
-	const currentIndex = navHistory.indexOf(currentRoute);
-
-	if (currentIndex > 0) {
-		const previousRoute = navHistory[currentIndex - 1];
-
-		const featureMap = {
-			'ExamPreparation': 'record_video',
-			'runSystemDiagnostics': 'systemDiagnosticSteps',
-			'Prevalidationinstruction': 'prevalidationSteps',
-			'IdentityVerificationScreenOne': 'verify_candidate',
-			'IdentityVerificationScreenTwo': 'verify_id',
-			'IdentityVerificationScreenThree': 'record_audio',
-			'IdentityVerificationScreenFour': 'record_room',
-			'MobileProctoring': 'mobile_proctoring',
-			'IdentityVerificationScreenFive': 'record_screen',
-		};
-
-		const requiredFeature = featureMap[previousRoute];
-
-		if (!requiredFeature || hasFeature(requiredFeature)) {
-			return previousRoute;
-		}
-	}
-
-	return null;
-};
-
 export const handlePreChecksRedirection = () => {
 	const sessionSetting = localStorage.getItem('precheckSetting');
 	const preChecksStep = convertDataIntoParse('preChecksSteps');
@@ -2557,8 +2468,6 @@ export const handlePreChecksRedirection = () => {
 		} else if (!preChecksStep?.screenSharing && hasFeature('record_screen')) {
 			return 'IdentityVerificationScreenFive';
 		}
-		// Nothing left: showTab() with no screen finishes through closeModal(), which verifies
-		// completion. Calling closeModal() here as well reported completion twice.
 		return null;
 	} else {
 		if ((window.mereos.precheckCompleted && hasFeature('record_screen')) || navHistory?.includes('IdentityVerificationScreenFive')) {
@@ -2597,9 +2506,6 @@ const logWithStyle = (message, style, object = null) => {
 	}
 };
 
-// Language switch "morph", same as dashboard-candidate: the old text blurs and fades out while the
-// new text sharpens in, using the View Transitions API. The library runs inside other sites, so
-// the styles that turn off the browser's default cross-fade only apply during this transition.
 const LANGUAGE_MORPH_MS = 450;
 const LANGUAGE_MORPH_BLUR = '6px';
 const LANGUAGE_TRANSITION_CLASS = 'mereos-language-transition';
@@ -2664,8 +2570,6 @@ export const initializeI18next = () => {
 	const schoolLanguage = localStorage.getItem('schoolTheme') !== undefined ? JSON.parse(localStorage.getItem('schoolTheme')) : {};
 	const defaultLanguage = schoolLanguage?.language || 'en';
 
-	// Re-running init() emits 'languageChanged', which re-runs every screen's listener
-	// (including hidden screens that restart the webcam), so only switch when needed.
 	if (i18next.isInitialized) {
 		const language = normalizeLanguage(defaultLanguage);
 		if (i18next.language !== language) {
@@ -2822,12 +2726,6 @@ export const getCPUInfo = () => {
 const UPLOAD_PAYLOAD_SIZES_KB = [512, 2048, 8192, 10240];
 const MIN_UPLOAD_DURATION_SEC = 0.8;
 
-/*
-	Purpose:
-	- Estimate upload speed with progressively larger payloads.
-	- Uses 4 strategic sizes (512KB → 10MB) and stops once upload duration >= 0.8s.
-	- Falls back to the longest-duration attempt for very fast connections.
-*/
 export const getNetworkUploadSpeed = async () => {
 	try {
 		const url = `${BASE_URL}/general/candidate_info/`;
@@ -2866,26 +2764,6 @@ export const getNetworkUploadSpeed = async () => {
 	}
 };
 
-/*
-	Purpose:
-	- POST a JSON body to the server.
-	- Measure ONLY the upload portion (bytes leaving the client), not server processing time.
-
-	Timing approach:
-	- We use upload lifecycle events:
-	  - http.upload.onloadstart -> marks when the upload begins
-	  - http.upload.onloadend   -> marks when the upload finishes sending bytes
-	- This is generally more reliable than relying purely on onprogress for timing.
-
-	Byte counting approach:
-	- Prefer actual bytes reported by upload progress (e.loaded).
-	- If progress doesn't provide bytes (can happen in some environments),
-	  fall back to estimating bytes from the UTF-8 size of the JSON body.
-
-	Return values:
-	- resolve({ duration, bitsLoaded }) when the measurement is valid
-	- resolve(null) when the attempt should be ignored (failed request, non-200, unreliable timing, etc.)
-*/
 async function sendUploadRequest(url, data) {
 	const token = await Promise.resolve(getAuthenticationToken());
 
@@ -2900,17 +2778,12 @@ async function sendUploadRequest(url, data) {
 		http.setRequestHeader('Content-Type', 'application/json');
 		http.setRequestHeader('token', token);
 
-		// Build request body once so we can:
-		// 1) send it
-		// 2) estimate payload size if progress events don't give us bytes
 		const body = JSON.stringify(data);
 
 		// Upload timestamps in milliseconds (performance.now()).
 		let uploadStart = null;
 		let uploadEnd = null;
 
-		// Bytes reported by upload progress.
-		// We'll store the latest value we see.
 		let loadedBytesFromProgress = 0;
 
 		http.upload.onloadstart = () => {
@@ -2919,8 +2792,6 @@ async function sendUploadRequest(url, data) {
 		};
 
 		http.upload.onprogress = (e) => {
-			// Progress event gives us how many bytes have been uploaded so far.
-			// Some browsers / environments may not fire this consistently.
 			if (e?.loaded) loadedBytesFromProgress = e.loaded;
 		};
 
@@ -2933,26 +2804,15 @@ async function sendUploadRequest(url, data) {
 			// readyState 4 means the full request/response cycle completed.
 			if (http.readyState !== 4) return;
 
-			// Only treat HTTP 200 as success (as per current logic).
-			// Anything else is considered a failed attempt and we let caller try the next payload size.
 			if (http.status !== 200) return resolve(null);
 
-			// If uploadEnd didn't get recorded (rare), fallback to now.
-			// If uploadStart never recorded, start=end -> duration becomes 0 and we reject below.
 			const end = uploadEnd ?? performance.now();
 			const start = uploadStart ?? end;
 
-			// Upload duration in seconds.
-			// NOTE: This measures upload time only, not total request time.
 			const duration = (end - start) / 1000;
 
-			// If uploadStart never fired or timing got collapsed, duration will be ~0.
-			// That reading is too unreliable, so ignore the attempt.
 			if (!duration || duration <= 0) return resolve(null);
 
-			// Byte calculation:
-			// - If progress reported bytes, use that (best case).
-			// - Otherwise, estimate bytes from the UTF-8 byte length of the JSON string.
 			const bytesLoaded =
 				loadedBytesFromProgress > 0 ? loadedBytesFromProgress : getUtf8ByteLength(body);
 
@@ -2966,10 +2826,6 @@ async function sendUploadRequest(url, data) {
 			resolve({ duration, bitsLoaded });
 		};
 
-		// Network-level failure:
-		// - blocked by proxy/VPN/firewall
-		// - offline / DNS issues
-		// - CORS/network error scenarios that surface as an XHR error
 		http.onerror = () => resolve(null);
 
 		// If timeout is configured elsewhere in the app/environment, treat it as a failed attempt.
@@ -2993,30 +2849,56 @@ const DOWNLOAD_TEST_URL = 'https://d3ia9qn5swl78e.cloudfront.net/images/detectio
 const DOWNLOAD_TEST_SIZE_BYTES = 1263722;
 const DOWNLOAD_TEST_TIMEOUT_MS = 20000;
 
-export const getNetworkDownloadSpeed = () => {
+const toSpeed = (bits, durationSec) => {
+	const speedBps = (bits / durationSec).toFixed(2);
+	const speedKbps = (speedBps / 1024).toFixed(2);
+	const speedMbps = (speedKbps / 1024).toFixed(2);
+	return { speedBps, speedKbps, speedMbps };
+};
+
+export const getNetworkDownloadSpeed = ({ minMbps } = {}) => {
+	const requiredMbps = Number(minMbps ?? getSecureFeatures()?.settings?.download_speed);
+	const bitsLoaded = DOWNLOAD_TEST_SIZE_BYTES * 8;
+	// Longest a passing download can take, plus headroom for connection setup.
+	const failAfterMs = requiredMbps > 0
+		? Math.min(DOWNLOAD_TEST_TIMEOUT_MS, (bitsLoaded / (requiredMbps * 1024 * 1024)) * 1000 * 1.25 + 1000)
+		: DOWNLOAD_TEST_TIMEOUT_MS;
+
 	return new Promise((resolve, reject) => {
 		const download = new Image();
+		const url = `${DOWNLOAD_TEST_URL}?nnn=${Date.now()}`;
 		let startTime = null;
 
-		const timeoutId = setTimeout(() => {
+		const stop = () => {
 			download.onload = null;
 			download.onerror = null;
 			download.src = '';
-			reject(new Error('Download speed test timed out'));
-		}, DOWNLOAD_TEST_TIMEOUT_MS);
+		};
+
+		const timeoutId = setTimeout(() => {
+			stop();
+			if (requiredMbps > 0) {
+				resolve({ ...toSpeed(bitsLoaded, failAfterMs / 1000), incomplete: true });
+			} else {
+				reject(new Error('Download speed test timed out'));
+			}
+		}, failAfterMs);
 
 		download.onload = () => {
 			clearTimeout(timeoutId);
-			const duration = (performance.now() - startTime) / 1000;
+			let duration = (performance.now() - startTime) / 1000;
+			try {
+				const entry = performance.getEntriesByName(url).pop();
+				if (entry?.responseEnd > entry?.startTime) {
+					duration = (entry.responseEnd - entry.startTime) / 1000;
+				}
+			} catch (_error) { /* keep the wall-clock duration */ }
+
 			if (!duration || duration <= 0) {
 				reject(new Error('Invalid download duration'));
 				return;
 			}
-			const bitsLoaded = DOWNLOAD_TEST_SIZE_BYTES * 8;
-			const speedBps = (bitsLoaded / duration).toFixed(2);
-			const speedKbps = (speedBps / 1024).toFixed(2);
-			const speedMbps = (speedKbps / 1024).toFixed(2);
-			resolve({ speedBps, speedKbps, speedMbps });
+			resolve(toSpeed(bitsLoaded, duration));
 		};
 
 		download.onerror = () => {
@@ -3025,25 +2907,8 @@ export const getNetworkDownloadSpeed = () => {
 		};
 
 		startTime = performance.now();
-		download.src = `${DOWNLOAD_TEST_URL}?nnn=${Date.now()}`;
+		download.src = url;
 	});
-};
-
-export const checkPermissionStatus = async () => {
-	const results = {};
-
-	if (navigator.permissions) {
-		try {
-			const camStatus = await navigator.permissions.query({ name: 'camera' });
-			const micStatus = await navigator.permissions.query({ name: 'microphone' });
-			results.camera = camStatus.state; // 'granted' | 'denied' | 'prompt'
-			results.microphone = micStatus.state;
-		} catch (err) {
-			console.warn('Permission check failed', err);
-		}
-	}
-
-	return results;
 };
 
 export const handleBackendError = (t, error) => {
@@ -3214,16 +3079,6 @@ export const getVideoIdForStep = (step) => {
 	return stepToVideoId[step] || null;
 };
 
-export const getCurrentStep = () => {
-	const navHistory = JSON.parse(localStorage.getItem('navHistory')) || [];
-	return navHistory[navHistory.length - 1] || null;
-};
-
-export const hasHelpVideo = () => {
-	const currentStep = getCurrentStep();
-	return !!stepToVideoId[currentStep];
-};
-
 export const detectBrowserActions = async () => {
 	const navEntries = performance.getEntriesByType('navigation');
 	if (!navEntries || !navEntries.length) {
@@ -3241,10 +3096,6 @@ export const detectBrowserActions = async () => {
 		localStorage.removeItem('examLeaveTime');
 	}
 
-	/*
-	 * Only notify LMS on real return to an in-progress exam (reload/back/leave), not on
-	 * first page load where navType is typically "navigate" without examLeaveTime.
-	 */
 	const isActiveSession = session?.quizStartTime > 1 && session?.sessionStatus === 'Attending';
 	const isNavigationReturn = navType === 'reload' || navType === 'back_forward' || (navType === 'navigate' && leaveTime);
 

@@ -3,6 +3,7 @@ import i18next from 'i18next';
 import { 
 	checkCamera, 
 	checkMicrophone,
+	getLastLocationError,
 	getLocation,
 	getSecureFeatures, 
 	isSecureProfileLoaded,
@@ -18,9 +19,6 @@ let cameraStream = null;
 let audioStream = null;
 let locationMonitorInterval = null;
 let locationErrorRegistered = false;
-// Each run of the screen gets an id. Results from an older run (the screen re-rendered, e.g.
-// after a reload or language/session-resume navigation) are ignored, and Continue stays
-// disabled until the latest run has finished all of its checks.
 let activeRunId = 0;
 let initialChecksDone = false;
 
@@ -75,6 +73,7 @@ const renderUI = (tab1Content) => {
                 <div class="container-middle box-section">
                     ${diagnosticItemsHTML}
                 </div>
+                <div class="diagnostic-hint" id="locationHint" role="status" hidden></div>
                 <div class="button-section">
                     <button class="orange-hollow-btn" id="diagnosticRefreshBtn" style="display: none;">
                         ${i18next.t('refresh')}
@@ -294,7 +293,24 @@ const getFailedDiagnostics = () => {
 	return failedItems;
 };
 
+const LOCATION_HINT_KEYS = {
+	denied: 'location_permission_blocked',
+	unavailable: 'location_unavailable_on_device',
+	timeout: 'location_unavailable_on_device',
+	unsupported: 'location_not_working',
+};
+
+const updateLocationHint = (isSuccess) => {
+	const hint = window.mereos.shadowRoot?.getElementById('locationHint');
+	if (!hint) return;
+	const key = isSuccess ? null : LOCATION_HINT_KEYS[getLastLocationError()];
+	hint.dataset.key = key || '';
+	hint.textContent = key ? i18next.t(key) : '';
+	hint.hidden = !key;
+};
+
 const setElementStatus = (id, status, isSuccess) => {
+	if (id === 'location') updateLocationHint(!!isSuccess);
 	const statusIcon = window.mereos.shadowRoot.getElementById(`${id}StatusIcon`);
 	const statusLoading = window.mereos.shadowRoot.getElementById(`${id}StatusLoading`);
 	if (!statusIcon || !statusLoading) {
@@ -345,7 +361,11 @@ const updateRefreshButtonVisibility = () => {
 const startLocationMonitoring = () => {
 	if (locationMonitorInterval) return;
 
+	let lookupInFlight = false;
 	locationMonitorInterval = setInterval(async () => {
+		// A lookup can take up to ~25s now; don't stack a new one every 2s.
+		if (lookupInFlight) return;
+		lookupInFlight = true;
 		try {
 			const location = await getLocation();
 
@@ -380,6 +400,8 @@ const startLocationMonitoring = () => {
 		} catch (error) {
 			sentryExceptioMessage(error,{type:'error',message:`Error during location monitoring`});
 			logger.error('Error during location monitoring:', error);
+		} finally {
+			lookupInFlight = false;
 		}
 	}, 2000);
 };
@@ -532,6 +554,11 @@ const updateDiagnosticText = () => {
 	const continueBtn = window.mereos.shadowRoot.getElementById('diagnosticContinueBtn');
 	if (continueBtn) {
 		continueBtn.textContent = i18next.t('continue');
+	}
+
+	const locationHint = window.mereos.shadowRoot.getElementById('locationHint');
+	if (locationHint?.dataset.key) {
+		locationHint.textContent = i18next.t(locationHint.dataset.key);
 	}
 	
 	const refreshBtn = window.mereos.shadowRoot.getElementById('diagnosticRefreshBtn');

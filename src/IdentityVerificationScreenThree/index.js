@@ -46,20 +46,28 @@ export const IdentityVerificationScreenThree = async (tabContent) => {
 
 	// Swaps the waveform for a placeholder while the microphone can't be used.
 	const setMicUnavailable = (unavailable) => {
+		const changed = micUnavailable !== unavailable;
 		micUnavailable = unavailable;
 		const canvas = tabContent.querySelector('#audio-wavesform-canvas');
 		const placeholder = tabContent.querySelector('.ivst-mic-placeholder');
+		// The sentence to read aloud means nothing while the microphone can't be used.
+		const audioText = tabContent.querySelector('.ivst-audio-text');
+		if (audioText) audioText.style.display = unavailable ? 'none' : '';
 		if (canvas) canvas.style.display = unavailable ? 'none' : '';
 		if (placeholder) placeholder.style.display = unavailable ? 'flex' : 'none';
+		// Record Audio can't work without a microphone: re-render so it is disabled / re-enabled.
+		if (changed && tabContent.querySelector('.ivst-btn-container')) updateButtons();
 	};
 
 	const initializeAudioContext = async () => {
 		try {
-			const audioPermission = await navigator.permissions.query({ name: 'microphone' });
-			if (audioPermission.state === 'granted') {
-				// This runs when the screen opens and again on "Start recording". Release the previous
-				// stream and audio context first; otherwise the first microphone stream is orphaned and
-				// keeps the microphone on even after the session ends.
+			let permissionState = null;
+			try {
+				permissionState = (await navigator.permissions.query({ name: 'microphone' })).state;
+			} catch (_queryError) {
+				permissionState = null;
+			}
+			if (permissionState !== 'denied') {
 				window.mereos.audioStream?.getTracks().forEach(track => track.stop());
 				if (audioContext && audioContext.state !== 'closed') {
 					audioContext.close();
@@ -76,7 +84,7 @@ export const IdentityVerificationScreenThree = async (tabContent) => {
 				setMicUnavailable(false);
 				return true;
 			} else {
-				throw audioPermission.state;
+				throw permissionState;
 			}
 		} catch (error) {
 			sentryExceptioMessage(error,{type:'error',message:'No mircophone detected'});
@@ -304,7 +312,7 @@ export const IdentityVerificationScreenThree = async (tabContent) => {
 				}
 				
 				btnContainer.insertAdjacentHTML('beforeend', `
-					<button class="orange-filled-btn" ${disabledBtn ? 'disabled' : ''}>${i18next.t('record_audio')}</button>
+					<button class="orange-filled-btn" ${disabledBtn || micUnavailable ? 'disabled' : ''}>${i18next.t('record_audio')}</button>
 				`);
 				btnContainer.querySelector('.orange-filled-btn').addEventListener('click', startRecording);
 			}
@@ -320,7 +328,7 @@ export const IdentityVerificationScreenThree = async (tabContent) => {
 			}
 
 			btnContainer.insertAdjacentHTML('beforeend', `
-				<button class="orange-filled-btn">${i18next.t('re_record_audio')}</button>
+				<button class="orange-filled-btn" ${micUnavailable ? 'disabled' : ''}>${i18next.t('re_record_audio')}</button>
 			`);
 			btnContainer.querySelector('.orange-filled-btn').addEventListener('click', startRecording);
 		} else {
@@ -330,13 +338,13 @@ export const IdentityVerificationScreenThree = async (tabContent) => {
 			
 			if (showPrevButton) {
 				btnContainer.insertAdjacentHTML('beforeend', `
-					<button class="orange-hollow-btn">${i18next.t('re_record_audio')}</button>
+					<button class="orange-hollow-btn" ${micUnavailable ? 'disabled' : ''}>${i18next.t('re_record_audio')}</button>
 				`);
 				btnContainer.querySelector('.orange-hollow-btn').addEventListener('click', startRecording);
 			} else {
 				// If no previous step button was showing before, just show re-record as hollow
 				btnContainer.insertAdjacentHTML('beforeend', `
-					<button class="orange-hollow-btn">${i18next.t('re_record_audio')}</button>
+					<button class="orange-hollow-btn" ${micUnavailable ? 'disabled' : ''}>${i18next.t('re_record_audio')}</button>
 				`);
 				btnContainer.querySelector('.orange-hollow-btn').addEventListener('click', startRecording);
 			}
@@ -440,8 +448,6 @@ export const IdentityVerificationScreenThree = async (tabContent) => {
 		micPermission.addEventListener('change', handlePermissionChange);
 		removeMicPermissionListener = () => micPermission.removeEventListener('change', handlePermissionChange);
 	} catch (permissionError) {
-		// Some browsers can't query the microphone permission; the placeholder then only
-		// updates when the microphone is next requested.
 	}
 
 	i18next.on('languageChanged', () => {

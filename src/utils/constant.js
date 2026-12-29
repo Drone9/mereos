@@ -130,13 +130,6 @@ export const examPreparationSteps = [
 	'record_screen',
 ];
 
-export const prevalidationSteps = [
-	'record_video', 
-	'record_audio',
-	'verify_id',
-	'record_room'
-];
-
 export const aiEventsFeatures = [
 	'object_detection', 
 	'multiple_people_detection',
@@ -149,8 +142,6 @@ export const tokenExpiredError = {
 	message: 'token_expired_login_again_to_perform_this_action'
 };
 
-// The candidate's secure profile (which pre-checks and recordings apply) isn't in storage,
-// e.g. init() hasn't finished or failed. Nothing can be checked or recorded without it.
 export const secureProfileMissingError = {
 	type: 'error',
 	code: 40071,
@@ -174,6 +165,4 @@ export const languages = [
 	{name: 'Welsh',value:'welsh', src: `${ASSET_URL}/flag-of-whales.png`,alt: '',keyword: 'cy'}
 ];
 
-// Same list (and URL) dashboard-candidate uses; edited on S3, so it isn't bundled with the library.
-// Customer pages need this host in their CSP connect-src, and the bucket's CORS must allow their origin.
 export const EXTENSIONS_LIST_URL = 'https://mereos-random.s3.eu-west-3.amazonaws.com/extension-list.json';

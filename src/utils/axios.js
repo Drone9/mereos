@@ -17,8 +17,6 @@ const callbackKeys = [
 
 export const notifyTokenExpired = () => {
 	const errorObj = createTokenExpiredError();
-	// The callbacks live on window.mereos; reading them from window meant 40023 never reached
-	// the integrator. One integrator function can be stored under several keys: call it once.
 	const notified = new Set();
 
 	callbackKeys.forEach(callbackKey => {

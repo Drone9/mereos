@@ -322,14 +322,8 @@ const updateRefreshButtonVisibility = () => {
 	}
 };
 
-// A missing extension fails almost instantly, so this only matters for installed ones: with
-// many probes in flight an installed extension can take well over 50ms to answer, and a short
-// timeout made detection flaky (sometimes detected, sometimes not).
 const EXTENSION_PROBE_TIMEOUT_MS = 1500;
 
-// Sentry (breadcrumbs, tracing, replay) and monitoring scripts on the host page wrap
-// window.fetch, and running ~5000 probes through those wrappers froze the page for about a
-// second. A blank iframe's fetch is the browser's own and makes the same requests.
 const createProbeFetch = () => {
 	const fallback = { probeFetch: window.fetch.bind(window), release: () => {} };
 	try {
@@ -370,8 +364,6 @@ const detectExtension = async (extension, probeFetch = window.fetch.bind(window)
 			status: response.status 
 		};
 	} catch (error) {
-		// Expected for every extension that isn't installed (thousands per check): not an error,
-		// so it is not sent to Sentry.
 		clearTimeout(timeoutId); 
 		controller.abort(); 
 		return { 
@@ -428,8 +420,6 @@ const detectExtensionsBatch = async (extensions, batchSize = 50) => {
 			
 			detected.push(...batchDetected);
 			
-			// Keep scanning: stopping at the first hit reported only part of the installed
-			// extensions, so after disabling those a retry found the next ones.
 			await new Promise(resolve => setTimeout(resolve, 0));
 		}
 	} finally {
@@ -443,8 +433,6 @@ const detectExtensionsBatch = async (extensions, batchSize = 50) => {
 const checkExtensions = async () => {
 	try {
 		const extensionsList = await getExtensionsList();
-		// The S3 list is edited outside this codebase, so skip entries without the expected
-		// { name, file } shape instead of failing the check for everyone.
 		const extensionArray = Object.entries(extensionsList || {})
 			.filter(([, data]) => data && typeof data.name === 'string' && typeof data.file === 'string')
 			.map(([id, data]) => ({

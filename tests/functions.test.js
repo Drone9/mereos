@@ -73,7 +73,7 @@ describe('getNetworkUploadSpeed', () => {
     jest.clearAllMocks();
   });
 
-  it('should calculate and return upload speed in Mbps when testUploadSpeed succeeds', async () => {
+  it('should calculate and return upload speed in Mbps when the upload request succeeds', async () => {
     axios.post.mockResolvedValue({ data: true });
 
     const result = await getNetworkUploadSpeed();
@@ -83,7 +83,7 @@ describe('getNetworkUploadSpeed', () => {
     expect(parseFloat(result.speedMbps)).toBeGreaterThan(0);
   });
 
-  it('should return false when testUploadSpeed fails', async () => {
+  it('should return false when the upload request fails', async () => {
     axios.post.mockRejectedValue(new Error('Network error'));
 
     const result = await getNetworkUploadSpeed();

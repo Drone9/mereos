@@ -8,12 +8,26 @@ import { findConfigs, findLastVisitedRoute, findPreviousPrecheckStep, getDateTim
 import { ASSET_URL } from '../utils/constant';
 import { isStreamLive, requestCameraStream, stopStream, waitForVideoReady } from '../utils/camera';
 
-import { uploadFileInS3Folder } from '../services/general.services.js';
+import { confirmCandidateUploadComplete, getCandidateUploadIntent, uploadFileInS3Folder } from '../services/general.services.js';
+import { v4 } from 'uuid';
 
 const RECORDING_MAX_DURATION_MS = 60000;
 const STOP_BUTTON_DELAY_MS = 3000;
+const ROOM_SCAN_FOLDER = 'room_scan_videos/';
+const ROOM_SCAN_FILE_TYPE = 3;
+const ROOM_SCAN_CONTENT_TYPE = 'video/mp4';
+const UPLOAD_FAILURE_MESSAGES = {
+	upload_intent_request_failed: 'room_scan_video_upload_link_failed',
+	upload_intent_missing_url: 'room_scan_video_upload_link_failed',
+	upload_to_s3_failed: 'room_scan_video_upload_to_storage_failed',
+	upload_to_s3_blocked: 'room_scan_video_upload_to_storage_failed',
+	upload_confirmation_failed: 'room_scan_video_upload_confirmation_failed',
+};
 const ERROR_MESSAGES = [
 	'something_went_wrong_please_upload_again',
+	'room_scan_video_upload_link_failed',
+	'room_scan_video_upload_to_storage_failed',
+	'room_scan_video_upload_confirmation_failed',
 	'camera_permission_denied',
 	'no_camera_found',
 	'camera_in_use',
@@ -30,6 +44,39 @@ const videoConstraints = {
 
 let currentLanguageHandler = null;
 let cleanupPreviousScreen = null;
+
+// authenticatedRequest() returns an error object instead of throwing when the token is gone.
+const unwrapApiResponse = (resp) => {
+	if (!resp || resp.type === 'error') throw new Error(resp?.message || 'request_failed');
+	return resp;
+};
+
+const buildRoomScanFileName = () => {
+	const candidateAssessment = convertDataIntoParse('candidateAssessment');
+	return `${candidateAssessment?.candidate?.id || ''}-${candidateAssessment?.assessment?.id || ''}-${v4()}.mp4`;
+};
+
+const requestUploadIntent = async (fileName) => unwrapApiResponse(await getCandidateUploadIntent({
+	folderName: ROOM_SCAN_FOLDER,
+	fileName,
+	contentType: ROOM_SCAN_CONTENT_TYPE,
+	fileType: ROOM_SCAN_FILE_TYPE,
+}));
+
+// Reads the presigned URL's own SigV4 expiry (X-Amz-Date + X-Amz-Expires).
+const getUploadIntentExpiresAt = (uploadUrl) => {
+	try {
+		const params = new URL(uploadUrl).searchParams;
+		const amzDate = params.get('X-Amz-Date');
+		const amzExpiresSeconds = Number(params.get('X-Amz-Expires'));
+		if (!amzDate || !amzExpiresSeconds) return null;
+		const isoDate = amzDate.replace(/^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/, '$1-$2-$3T$4:$5:$6Z');
+		const signedAt = new Date(isoDate).getTime();
+		return signedAt ? signedAt + (amzExpiresSeconds * 1000) : null;
+	} catch (_error) {
+		return null;
+	}
+};
 
 const getCameraErrorMessage = (error) => {
 	if (error?.name === 'NotAllowedError' || error?.name === 'PermissionDeniedError') return 'camera_permission_denied';
@@ -120,8 +167,6 @@ export const IdentityVerificationScreenFour = async (tabContent) => {
 		stream = null;
 	};
 
-	// Revoking the blob URL doesn't stop a <video> that already loaded it, so pause and empty
-	// every video in this tab; otherwise the recorded room scan keeps playing on the next step.
 	const stopVideoPlayback = () => {
 		tabContent.querySelectorAll('video').forEach((video) => {
 			video.pause();
@@ -182,8 +227,6 @@ export const IdentityVerificationScreenFour = async (tabContent) => {
 		updateUI();
 	};
 
-	// The only place the camera is opened. A newer request (or leaving the screen) discards
-	// an older one and stops its stream, so streams never leak and keep the camera busy.
 	const startCamera = async () => {
 		const requestId = ++cameraRequestId;
 
@@ -233,11 +276,19 @@ export const IdentityVerificationScreenFour = async (tabContent) => {
 		}
 	};
 
+	let uploadIntent = null;
+	const prefetchUploadIntent = () => {
+		const fileName = buildRoomScanFileName();
+		uploadIntent = { fileName, promise: requestUploadIntent(fileName).catch(() => null) };
+	};
+
 	const handleStartRecording = () => {
 		try {
 			if (!isStreamLive(stream) || mediaRecorder?.state === 'recording') {
 				return;
 			}
+
+			prefetchUploadIntent();
 
 			recordedChunks = [];
 			mediaRecorder = new MediaRecorder(stream);
@@ -356,6 +407,86 @@ export const IdentityVerificationScreenFour = async (tabContent) => {
 		showTab(previousRoute);
 	};
 
+	// New flow: presigned URL -> PUT straight to S3 -> confirm. Returns the stored object URL.
+	const uploadRoomScanDirect = async () => {
+		// 1. Presigned URL: reuse the one fetched when recording started if it's still valid.
+		const cached = uploadIntent;
+		let intent = cached ? await cached.promise : null;
+		const expiresAt = intent ? getUploadIntentExpiresAt(intent?.data?.upload_url) : null;
+		const cachedIntentIsUsable = !!(intent?.data?.upload_url && (!expiresAt || Date.now() < expiresAt - 10000));
+		const fileName = cachedIntentIsUsable ? cached.fileName : buildRoomScanFileName();
+
+		if (!cachedIntentIsUsable) {
+			try {
+				intent = await requestUploadIntent(fileName);
+			} catch (_intentError) {
+				throw new Error('upload_intent_request_failed');
+			}
+		}
+		// A presigned URL is single-use: a retry after a failure must ask for a new one.
+		uploadIntent = null;
+
+		const uploadUrl = intent?.data?.upload_url;
+		const fileKey = intent?.data?.file_key;
+		const requiredHeaders = intent?.data?.required_headers || { 'Content-Type': ROOM_SCAN_CONTENT_TYPE };
+		if (!uploadUrl || !fileKey) {
+			throw new Error('upload_intent_missing_url');
+		}
+
+		// 2. Upload straight to S3.
+		const videoFile = new File([blob], fileName, { type: blob.type || ROOM_SCAN_CONTENT_TYPE });
+		let putResponse;
+		try {
+			putResponse = await fetch(uploadUrl, { method: 'PUT', headers: requiredHeaders, body: videoFile });
+		} catch (_networkError) {
+			throw new Error('upload_to_s3_blocked');
+		}
+		if (!putResponse.ok) {
+			throw new Error('upload_to_s3_failed');
+		}
+
+		// 3. Confirm with the backend. No fallback past this point: the file is already in S3.
+		try {
+			unwrapApiResponse(await confirmCandidateUploadComplete({
+				fileKey,
+				folderName: ROOM_SCAN_FOLDER,
+				fileType: ROOM_SCAN_FILE_TYPE,
+			}));
+		} catch (_confirmError) {
+			throw new Error('upload_confirmation_failed');
+		}
+
+		// The object URL is the presigned URL without its signature, whichever bucket signed it.
+		return uploadUrl.split('?')[0];
+	};
+
+	const uploadRoomScanLegacy = async () => {
+		const resp = await uploadFileInS3Folder({ file: blob, folderName: 'videos' });
+		const fileKey = resp?.type === 'error' ? null : resp?.data?.file_key;
+		if (!fileKey) throw new Error('legacy_upload_missing_file_key');
+		return `https://mereos-corder.s3.eu-west-3.amazonaws.com/${fileKey}`;
+	};
+
+	// Reasons where the file never reached S3, so retrying through corder-api is safe.
+	const FALLBACK_REASONS = ['upload_intent_request_failed', 'upload_intent_missing_url', 'upload_to_s3_blocked', 'upload_to_s3_failed'];
+
+	const uploadRoomScanWithFallback = async () => {
+		try {
+			return await uploadRoomScanDirect();
+		} catch (directError) {
+			if (!FALLBACK_REASONS.includes(directError?.message)) throw directError;
+			logger.warn('Direct room scan upload failed, falling back to corder-api upload:', directError?.message);
+			registerEvent({ eventType: 'error', notify: false, eventName: 'room_scan_video_direct_upload_fallback', eventValue: directError?.message });
+			try {
+				return await uploadRoomScanLegacy();
+			} catch (legacyError) {
+				sentryExceptioMessage(legacyError, { type: 'error', message: 'Room scan legacy upload failed', details: { directReason: directError?.message } });
+				// Report the original reason so the candidate sees the matching message.
+				throw directError;
+			}
+		}
+	};
+
 	const uploadUserRoomVideo = async () => {
 		if (loading) return;
 		try {
@@ -363,58 +494,51 @@ export const IdentityVerificationScreenFour = async (tabContent) => {
 			textMessage = 'file_is_being_uploaded';
 			updateUI();
 
-			let url = await uploadFileInS3Folder({
-				file: blob,
-				folderName: 'videos'
-			});
+			const roomScanURL = await uploadRoomScanWithFallback();
+			updatePersistData('session', { room_scan_video: roomScanURL });
 
-			if (url?.data?.file_key) {
-				const fileUrl = url.data.file_key;
-				updatePersistData('session', { room_scan_video: `https://mereos-corder.s3.eu-west-3.amazonaws.com/${fileUrl}` });
+			const updatedSession = convertDataIntoParse('session');
+			const candidateInviteAssessmentSection = convertDataIntoParse('candidateAssessment');
 
-				const updatedSession = convertDataIntoParse('session');
-				const candidateInviteAssessmentSection = convertDataIntoParse('candidateAssessment');
-
-				try {
-					const sectionRecordResp = await addSectionSessionRecord(updatedSession, candidateInviteAssessmentSection);
-					logger.info('Section session record added successfully:', sectionRecordResp);
-				} catch (sectionError) {
-					logger.error('Error adding section session record:', sectionError);
-					sentryExceptioMessage(sectionError, { type: 'error', message: 'Failed to add section session record' });
-				}
-
-				loading = false;
-				recordingMode = 'uploaded_file';
-				textMessage = 'candidate_video_is_uploaded_successfully';
-				if(window.mereos.globalCallback){
-					window.mereos.globalCallback({
-						type:'success',
-						message: 'candidate_video_is_uploaded_successfully',
-						code:50014
-					});
-				}
-				updateUI();
-			} else {
-				throw new Error('room_scan_upload_missing_file_key');
+			try {
+				const sectionRecordResp = await addSectionSessionRecord(updatedSession, candidateInviteAssessmentSection);
+				logger.info('Section session record added successfully:', sectionRecordResp);
+			} catch (sectionError) {
+				logger.error('Error adding section session record:', sectionError);
+				sentryExceptioMessage(sectionError, { type: 'error', message: 'Failed to add section session record' });
+				registerEvent({ eventType: 'error', notify: false, eventName: 'room_scan_video_session_record_failed' });
 			}
+
+			loading = false;
+			recordingMode = 'uploaded_file';
+			textMessage = 'candidate_video_is_uploaded_successfully';
+			if(window.mereos.globalCallback){
+				window.mereos.globalCallback({
+					type:'success',
+					message: 'candidate_video_is_uploaded_successfully',
+					code:50014
+				});
+			}
+			updateUI();
 		} catch (error) {
 			loading = false;
-			textMessage = 'something_went_wrong_please_upload_again';
+			uploadIntent = null;
+			textMessage = UPLOAD_FAILURE_MESSAGES[error?.message] || 'something_went_wrong_please_upload_again';
 			recordingMode = 'stopRecording';
-			sentryExceptioMessage(error);
+			sentryExceptioMessage(error, { type: 'error', message: 'Room scan video upload failed', details: { reason: error?.message } });
+			registerEvent({ eventType: 'error', notify: false, eventName: 'room_scan_video_upload_failed', eventValue: error?.message });
 			if(window.mereos.globalCallback){
 				window.mereos.globalCallback({
 					type:'error',
 					message: 'something_went_wrong_please_upload_video_again',
-					code:40051
+					code:40051,
+					details: { reason: error?.message }
 				});
 			}
 			updateUI();
 		}
 	};
 
-	// Synchronous on purpose: an async render that clears the container, awaits, and then
-	// appends buttons lets overlapping renders duplicate buttons (only the first gets a listener).
 	const updateUI = () => {
 		clearInterval(window.mereos.recordingDotInterval);
 
@@ -570,9 +694,6 @@ export const IdentityVerificationScreenFour = async (tabContent) => {
 
 	cleanupPreviousScreen = cleanup;
 
-	// Leaving this step any other way than its own Next/Previous buttons (e.g. clicking another
-	// step) only hides the tab. Clean up as soon as it stops being the active tab; coming back
-	// re-runs this screen from scratch.
 	let wasTabActive = tabContent.classList.contains('active');
 	tabActiveObserver = new MutationObserver(() => {
 		const isTabActive = tabContent.classList.contains('active');

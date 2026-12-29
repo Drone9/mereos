@@ -225,8 +225,6 @@ export const sampleCanvasPixels = (ctx, width, height) => {
 	}
 };
 
-// Samples the real share (not the canvas copy) to tell "screen really is black" apart from
-// "the canvas copy broke".
 export const sampleSourcePixels = async (mediaTrack) => {
 	if (typeof window.ImageCapture !== 'function' || mediaTrack?.readyState !== 'live') {
 		return { sourceBlack: null, sourcePixels: [], sourceSampleError: 'image_capture_unavailable' };
